@@ -77,11 +77,14 @@
  mufu(%1,%1,2)
 %endmacro
 %define ex2(d,a) exp2_f d,a
+%define lg2(d,a) mufu(d,a,3)
 %define rcp(d,a) mufu(d,a,4)
 %define rsq(d,a) mufu(d,a,5)
 %define i2f(d,b) emit 0x5cb8000000002a00|ab(d,0,b),slow
+%define s8_to_f(d,b,s) emit 0x5cb8000000002200|ab(d,0,b)|((s)<<41),slow
 %define f2i(d,b) emit 0x5cb0000000001a00|ab(d,0,b),slow
 %define h2f(d,b) emit 0x5ca8000000000600|ab(d,0,b),slow
+%define h2f_hi(d,b) emit 0x5ca8000000000600|ab(d,0,b)|(1<<41),slow
 %define f2h(d,b) emit 0x5ca8000000000900|ab(d,0,b),slow
 %define ldg(d,a,t,o) emit 0xeed0200000000000|ab(d,a,o)|((t)<<48),slow
 %define stg(d,a,t,o) emit 0xeed8200000000000|ab(d,a,o)|((t)<<48),storectl
@@ -98,6 +101,10 @@
 %endmacro
 %macro advance 2
  emit 0x1c10000000000000|ab(%1,%1,%2)
+ emit 0x5c10080000000000|ab(%1+1,%1+1,ZR)
+%endmacro
+%macro adv_reg 2
+ emit 0x5c10800000000000|ab(%1,%1,%2)
  emit 0x5c10080000000000|ab(%1+1,%1+1,ZR)
 %endmacro
 

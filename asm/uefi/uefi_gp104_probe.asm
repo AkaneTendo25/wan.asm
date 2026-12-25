@@ -297,6 +297,16 @@ efi_main:
     mov rax,[wbin_ptr]
     lea rdx,[rax+AUTO_BYTES]
     call map_range
+    cmp byte [gp_train_mode],0
+    je .no_train_map
+    mov rax,[gt_dat_ptr]
+    mov rdx,rax
+    add rdx,[gt_dat_alloc]
+    call map_range
+    mov rax,[gt_out_ptr]
+    lea rdx,[rax+GT_OUT_BYTES]
+    call map_range
+.no_train_map:
 %endif
     mov rax,[log_buf]
     lea rdx,[rax+65536]
@@ -344,10 +354,13 @@ efi_main:
     jz restore
     bt dword [fw_cr4],18
     setc [restore_xcr0]
+    cmp byte [gp_train_mode],0
+    jne .skip_init_lat
     mov dword [rng_state],123
     mov rdi,[latent]
     mov ecx,[latent_count]
     call fill_normal
+.skip_init_lat:
 %endif
     call probe_gpu
 restore:
@@ -385,12 +398,22 @@ restore:
     popfq
     line '[gp104] firmware restored'
 %ifdef GP104_UNIFIED
+    cmp byte [gp_train_mode],0
+    jne .save_train
     cmp byte [d_ok],1
     jne finish
     call gp_save_latent
     test rax,rax
     jnz finish
     line 'GPU_LAT.F32_OK'
+    jmp finish
+.save_train:
+    cmp byte [gt_ok],1
+    jne finish
+    call gp_save_lora
+    test rax,rax
+    jnz finish
+    line 'LORA_OUT.ST_OK'
 %endif
 finish:
     cmp byte [auto_mode],0

@@ -317,17 +317,19 @@ d_tables:
     jmp gp104_ce_h2d
 
 ; Kernel metadata comes from the same declarations as the CUDA cubin.
-%macro dit_launch 4-12
+%macro dit_launch 4-28
+    %if (%0 - 4) > 24
+        %error dit_launch exceeds 24 QMD ABI arguments
+    %endif
     mov eax,%2
     mov [cbuf+20],eax
     mov eax,%3
     mov [cbuf+24],eax
-    mov dword [cbuf+8],%4
-    mov eax,%1 %+ _sm61-vec_add_sm61
-    mov edx,%1 %+ _sm61_regs
-    mov ecx,%1 %+ _sm61_shared
-    push rax
-    push rdx
+    mov dword [cbuf+28],1
+    mov eax,%4
+    mov [cbuf+8],eax
+    mov dword [cbuf+12],1
+    mov dword [cbuf+16],1
     %rotate 4
     %assign argno 0
     %rep %0-4
@@ -336,8 +338,9 @@ d_tables:
         %rotate 1
         %assign argno argno+1
     %endrep
-    pop rdx
-    pop rax
+    mov eax,%1 %+ _sm61-vec_add_sm61
+    mov edx,%1 %+ _sm61_regs
+    mov ecx,%1 %+ _sm61_shared
     call gp104_launch_qmd
 %endmacro
 %macro fp_linear 6

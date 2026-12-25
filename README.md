@@ -12,25 +12,25 @@ https://github.com/user-attachments/assets/4a4a6474-ee48-49d2-a161-f154f971d59b
 
 **OS-free UEFI CPU (`BOOTX64.EFI`, 152 KiB):** the same NASM 3D demoscene UI and live HDA tracker audio running without an OS, captured directly from QEMU WHPX (10 vCPU on i5-12600KF, QMP framebuffer + Intel HDA `-audiodev wav`): 1x speed 3D menu, ~70x INT8 diffusion + 3D WanVAE timelapse (audio muted), and 1x speed 33-frame 832x480 playback via direct writes to the GOP-provided framebuffer. This capture uses INT8 DiT weights (1.49 GB) and the default precomputed prompt embedding (`T5 0` in telemetry; pressing `P` encodes custom prompts on-device with UMT5-XXL when `UMT5.WBIN` is present).
 
-- **Assembly runtime.** 32,092 lines of x86-64 NASM (59 files) and 7,236 lines of PTX (13 files). CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) are standalone binaries; the Linux GPU build links against `libcuda.so.1`, and the Windows build loads `nvcuda.dll` at runtime. Both JIT-compile the embedded PTX via `cuModuleLoadData`.
-- **Runs without an OS.** The unified `BOOTX64.EFI` (152 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The 88 KiB `BOOTX64_UEFI_BS.EFI` keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
+- **Assembly runtime.** 35,804 lines of x86-64 NASM (61 files) and 7,236 lines of PTX (13 files). CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) are standalone binaries; the Linux GPU build links against `libcuda.so.1`, and the Windows build loads `nvcuda.dll` at runtime. Both JIT-compile the embedded PTX via `cuModuleLoadData`.
+- **Runs without an OS.** The unified `BOOTX64.EFI` (204 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The 88 KiB `BOOTX64_UEFI_BS.EFI` keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
 - **Custom CPU and GPU kernels.** All compute kernels are implemented directly in NASM, PTX, and `sm_61` SASS rather than calling cuBLAS, cuDNN, CUTLASS, or BLAS libraries: AVX2/FMA/AVX-VNNI GEMM, FlashAttention, Winograd 3D VAE, SentencePiece, and 24-layer UMT5-XXL on CPU (`wan.asm.bin`, 53 KiB static ELF64 on Linux syscalls and a `futex` thread pool); 13 PTX modules on GPU covering FP16, W8A8, SageAttention, Blackwell MXFP4 (`sm_120a`), and FlashAttention backward (plus host-side MagCache step skipping).
 - **Linux and Windows GPU binaries.** `wan_gpu.asm.bin` (230 KiB on Linux/WSL2, links `libcuda.so.1`) and `wan_gpu.exe` (252 KiB Windows PE32+, statically imports `kernel32.dll`, loads `nvcuda.dll` dynamically). Reads Wan and Diffusers `.safetensors` directly via 64 MiB streaming buffers.
 - **LoRA training.** 3D VAE encoder dataset packing (`--pack-wds`), activation checkpointing, 40 KiB SMEM FlashAttention backward (0 register spills reported by `ptxas` on SM86), AdamW, and ComfyUI-compatible `.safetensors` output. 0.79 s/step (images) and 3.62 s/step (17-frame video) at 832x480, batch size 1 on an RTX 3090.
 - **Unified assembly 3D UI and tracker audio.** The same x86-64 NASM 3D tunnel, Z-buffered rotating torus, copperbars, sine-scroller, and 5-channel ProTracker-compatible `.MOD` player/mixer (`asm/ui_draw.inc`, `asm/uefi/uefi_demo.asm`, `asm/uefi/uefi_tracker.asm`) drive both OS-free `BOOTX64.EFI` (UEFI GOP + Intel HDA DMA) and native Windows `wan_gpu.exe --ui` (`user32`/`gdi32`/`winmm` loaded dynamically, live per-step TAEHV previews, and 16 fps playback).
-- **OS-free DiT on NVIDIA Pascal GP104.** On a physical GTX 1070 (8 GiB), the GP104 driver runs four INT8 DiT steps (`dmd=1`, `shift=5`) in 332.1 s at VBIOS boot clocks using direct `sm_61` SASS, matching the CPU AVX-VNNI reference bit-for-bit (`cos_sim = 1.000000`, `max_abs_err = 0.0`).
+- **OS-free DiT inference and LoRA training on NVIDIA Pascal GP104.** On a physical GTX 1070 (8 GiB), the GP104 driver runs four INT8 DiT inference steps (`dmd=1`, `shift=5`) in 332.1 s at VBIOS boot clocks using direct `sm_61` SASS, matching the CPU AVX-VNNI reference bit-for-bit (`cos_sim = 1.000000`, `max_abs_err = 0.0`). Using the same OS-free driver, `BOOTX64.EFI` also trains 30-layer rank-16 W8A32 QLoRA adapters (`300` target matrices, `21.9M` trainable parameters, `2.24 GiB` VRAM) at 37.6 s/step with zero-atomic `sm_61` SASS kernels and exports a ComfyUI-compatible 900-key `.safetensors` file directly to FAT32 (`-18.23%` fixed-probe loss drop after 10 steps).
 
 ## Where it runs
 
 | Binary | Size | Platform & requirements | Status |
 |---|---:|---|---|
 | `wan.asm.bin` | 53 KiB | Linux x86-64 (AVX2, FMA, F16C; AVX-VNNI optional) | working |
-| `BOOTX64.EFI` | 155,648 bytes (152 KiB) | Unified UEFI, GP104 or CPU AVX2 | physical GTX 1070 and QEMU |
+| `BOOTX64.EFI` | 208,896 bytes (204 KiB) | Unified UEFI, GP104 (inference + QLoRA training) or CPU AVX2 | physical GTX 1070 and QEMU |
 | `BOOTX64_UEFI_BS.EFI` | 90,112 bytes (88 KiB) | UEFI Boot Services throughout (disk I/O, x2APIC MP Services) | physical Ryzen 5 1600 |
 | `wan_gpu.asm.bin` | 230 KiB | Linux / WSL2, NVIDIA `sm_86`+ (`sm_120a` for MXFP4) | working (RTX 3090) |
 | `wan_gpu.exe` | 252 KiB | Windows x64, NVIDIA `sm_86`+ (CLI + native `--ui`) | working (RTX 3090) |
 | `BOOTX64_GP104.EFI` | 28,160 bytes (27.5 KiB) | Standalone UEFI diagnostics | physical GTX 1070 and OVMF |
-| `sm61_kernels.cubin` | 47,328 bytes (46.2 KiB) | Pascal SASS for CUDA Driver validation | physical GTX 1070 |
+| `sm61_kernels.cubin` | 94,368 bytes (92.2 KiB) | Pascal SASS (inference + QLoRA training) for CUDA Driver validation | physical GTX 1070 |
 
 ## Quick start
 
@@ -106,7 +106,7 @@ The INT8 export writes `build/wan.wbin` (`wan_perflow_int8.wbin` on Hugging Face
 
 ## Booting from UEFI
 
-`BOOTX64.EFI` (155,648 bytes) reads the GOP framebuffer, ACPI RSDP, and memory map from firmware, then calls `ExitBootServices()`. After `ExitBootServices()`, it sets up a GDT/IDT, 4-level 2 MiB page tables, `IA32_PAT` write-combining on the framebuffer, PIT-calibrated RDTSC timing, PCI VirtIO-blk + FAT32 reading, ACPI MADT + LAPIC INIT-SIPI SMP, PS/2 input, and COM1 telemetry.
+`BOOTX64.EFI` (208,896 bytes) reads the GOP framebuffer, ACPI RSDP, and memory map from firmware, then calls `ExitBootServices()`. After `ExitBootServices()`, it sets up a GDT/IDT, 4-level 2 MiB page tables, `IA32_PAT` write-combining on the framebuffer, PIT-calibrated RDTSC timing, PCI VirtIO-blk + FAT32 reading, ACPI MADT + LAPIC INIT-SIPI SMP, PS/2 input, and COM1 telemetry.
 
 On real hardware, `BOOTX64.EFI` preloads files through firmware before `ExitBootServices()` (or reads VirtIO-blk directly afterwards). `BOOTX64_UEFI_BS.EFI` (90,112 bytes) stays in UEFI Boot Services for disk I/O and MP Services throughout (e.g., on x2APIC systems). Both images are emitted directly by NASM (`asm/uefi/uefi_pe.inc`).
 
@@ -235,13 +235,24 @@ The unified `BOOTX64.EFI` includes automatic GP104 detection, CPU fallback, the 
    *(After `ExitBootServices()`, `BOOTX64.EFI` polls PS/2 (8042) for keyboard input. On modern motherboards with USB-only keyboards and no legacy USB keyboard emulation, add `autostart=1` to `WAN.CFG` to start GP104 generation automatically after USB preload.)*
 6. Disable **Secure Boot** in UEFI firmware settings and boot the USB drive in UEFI mode. Live file preload progress is shown on screen before `ExitBootServices()`; press `Enter` in the 3D menu (or use `autostart=1`) to generate on GP104 with per-step TAEHV previews and 16 fps playback via GOP.
 
-The driver checks BAR mappings and a 16 MiB Copy Engine transfer, loads signed firmware, binds Pascal compute class `0xC1C0` and dispatches direct `sm_61` SASS. NASM emits the instruction bundles directly. The separate `sm61_kernels.cubin` packages the same kernels for CUDA Driver tests on Windows.
+The driver checks BAR mappings and a 16 MiB Copy Engine transfer, loads signed firmware, binds Pascal compute class `0xC1C0` and dispatches direct `sm_61` SASS. NASM emits the instruction bundles directly (`asm/gpu/sm61_kernels.asm`, `asm/gpu/sm61_train_kernels.asm`, and `asm/gpu/sass_sm61.inc`). The separate `sm61_kernels.cubin` packages the same inference and training kernels for CUDA Driver validation on Windows (`tools/run_sm61_train_remote.py`).
+
+### OS-free W8A32 QLoRA training on GP104
+
+When `\TRAIN.DAT` (`WANDAT01`, `F=1`, `seq <= 1600`) and `\TRAIN.CFG` are present alongside `\WAN.WBIN` in armed mode (`\GP104.ARM`), `BOOTX64.EFI` runs full 30-layer W8A32 QLoRA training (`rank <= 16`, 300 target matrices across self-attention, cross-attention, and FFN, `21,872,640` trainable parameters) directly on the GTX 1070 without an OS or CUDA driver (`asm/uefi/gp104_train.inc`).
+
+- **Zero-atomic `sm_61` training kernels:** W8A32 dequantized backward GEMM, FP32 LoRA forward/backward (`dA`/`dB`), 3-pass split-Q/KV FlashAttention-2 backward (avoiding atomic accumulation on `dK`/`dV`), layer/RMS norm, RoPE, SiLU, and GELU backward kernels, plus FP32 master-weight AdamW with global gradient norm clipping.
+- **VRAM budget & disk export:** All frozen INT8 base weights (`0x20000000..0x79926900`, `1.40 GiB`) and the dynamic training arena (`0x79926900..0xAF89B200`, `0.84 GiB` covering FP32 LoRA master weights, AdamW moments, activation checkpoints, and scratch buffers) fit in **2.24 GiB** of VRAM (peak 32-bit VA `2.74 GiB`). After training, `BOOTX64.EFI` serializes a ComfyUI-compatible 900-key `.safetensors` adapter (`43,851,352` bytes), computes its IEEE CRC32 in memory, restores firmware state, writes `\LORA_OUT.ST` to FAT32, and re-reads the file from disk to verify the CRC32 before cold reset.
+- **`\TRAIN.CFG` keys (defaults shown):** `steps=10`, `rank=16`, `alpha_e6=16000000`, `lr_e6=200`, `wd_e6=10000`, `clip_e6=1000000`, `shift_e6=3000000`, `fixed_t_e6=0` (0 samples logit-normal shifted timesteps; non-zero pins `t = fixed_t_e6 * 1e-6`), `seed=1337`.
+- **Physical GTX 1070 benchmark (10 steps, `832x480` 1-frame sample, `r=16`, `alpha=16`, `lr=2e-4`, `shift=3`, `seed=1337`):**
+  - **Throughput:** `37.59–37.61 s/step` (`376.103 s` total) at VBIOS boot clocks (vs `~11.0 s/step` running the same `sm61_kernels.cubin` kernels under the Windows CUDA driver at P0 clocks).
+  - **Convergence & verification:** Training loss moved from `0.251253` to `0.191958` (`gnorm 0.220215 -> 0.045829`); fixed-probe evaluation at `t=0.5` (`seed=2336`, zero-B baseline vs 10-step UEFI adapter) showed a **-18.23%** loss drop (`0.261245 -> 0.213629`, `gnorm 0.081203 -> 0.054658`). IEEE CRC32 matched identically across GPU readback (`9F49B419`), FAT32 disk verification (`9F49B419`), and host readback, and `verify_lora_comfy.py` passed (`OK tensors=900 rank=16`).
 
 For diagnostics, `BOOTX64_GP104.EFI` writes `\GP104.LOG` on a writable test volume. **Both `BOOTX64.EFI` and `BOOTX64_GP104.EFI` honor `\GP104.ARM`: when present, automatic boot deletes the marker and `\EFI\BOOT\BOOTX64.EFI` before GPU access.** Check the boot order first; a firmware watchdog cannot guarantee recovery from a bus hang.
 
 Not implemented: PMU P0 reclocking and an `sm_61` SASS port of `WAN_VAE`.
 
-The log below was captured in one-shot armed mode (`\GP104.ARM` present on unified `BOOTX64.EFI`): DiT only, with the FP32 latent written to `GPU_LAT.F32` and decoded on CPU afterwards.
+The logs below were captured in one-shot armed mode (`\GP104.ARM` present on unified `BOOTX64.EFI`): first for 4-step DiT inference (FP32 latent written to `GPU_LAT.F32` and decoded on CPU afterwards), and second for 10-step W8A32 QLoRA training (900-key ComfyUI adapter written to `LORA_OUT.ST`).
 
 <details>
 <summary><strong>Physical GTX 1070 OS-free execution log (<code>GP104.LOG</code>, 4 steps, 332.1 s)</strong></summary>
@@ -392,6 +403,66 @@ GPU_LAT.F32_OK
 
 </details>
 
+<details>
+<summary><strong>Physical GTX 1070 OS-free QLoRA training log (<code>GP104.LOG</code>, 10 steps, 376.1 s, 900-key ComfyUI export)</strong></summary>
+
+```text
+[gp104] UEFI GP104 PCIe/BAR0 probe
+[gp104] Auto-mode armed: self-disarmed \EFI\BOOT\BOOTX64.EFI
+stage=PRE_GPU
+CRC32_SRC=40FC470B
+GP104_FW_CRC_OK
+TRAIN_CFG_OK
+TRAIN_INPUT_OK
+GOP_BASE=00000000F1000000
+[gp104] 2MiB paging + PAT OK
+[gp104] BDF 09:00.0 10DE:1B81 CLASS=030000
+PCI_COMMAND=0007
+BAR0=00000000FC000000
+BAR1=00000000E0000000
+BAR2=00000000F0000000
+PMC_BOOT_0=134000A1
+VRAM_MIB=8192
+VRAM_8192_OK
+DMA_CE_CRC_OK
+ACR_PASS
+FECS_BIND_OK
+FECS_GOLDEN_OK
+PGRAPH_0xC1C0_BOUND
+VEC_ADD_CHECKED=4096 MISMATCH=0
+SM61_COMPUTE_VEC_ADD_OK
+TRAIN_ARENA_BASE=79926900
+TRAIN_ARENA_END=AF89B200
+TRAIN_WEIGHTS_OK
+TRAIN_INIT_OK
+TRAIN_START
+TRAIN_STEP=1 LOSS_E6=251253 GNORM_E6=220215 TRAIN_STEP_MS=37596
+TRAIN_STEP=2 LOSS_E6=258229 GNORM_E6=86651 TRAIN_STEP_MS=37593
+TRAIN_STEP=3 LOSS_E6=256425 GNORM_E6=78420 TRAIN_STEP_MS=37590
+TRAIN_STEP=4 LOSS_E6=197550 GNORM_E6=78842 TRAIN_STEP_MS=37590
+TRAIN_STEP=5 LOSS_E6=203995 GNORM_E6=74271 TRAIN_STEP_MS=37609
+TRAIN_STEP=6 LOSS_E6=181665 GNORM_E6=74293 TRAIN_STEP_MS=37605
+TRAIN_STEP=7 LOSS_E6=172544 GNORM_E6=78071 TRAIN_STEP_MS=37598
+TRAIN_STEP=8 LOSS_E6=165531 GNORM_E6=65092 TRAIN_STEP_MS=37592
+TRAIN_STEP=9 LOSS_E6=180430 GNORM_E6=44089 TRAIN_STEP_MS=37602
+TRAIN_STEP=10 LOSS_E6=191958 GNORM_E6=45829 TRAIN_STEP_MS=37594
+LORA_CRC32_MEM=9F49B419
+TRAIN_TOTAL_MS=376103
+TRAIN_OK
+GR_CHANNEL_STOPPED
+HALT_MBOX0=0000001D
+ACR_UNLOAD_OK
+WPR_RELEASE_START=00FFFE02
+WPR_RELEASE_LIMIT=00000003
+Firmware BARs restored
+[gp104] firmware restored
+LORA_OUT_BYTES=43851352 LORA_CRC32_DISK=9F49B419
+LORA_OUT.ST_OK
+[gp104] Cold reset
+```
+
+</details>
+
 ## Reference
 
 <details>
@@ -428,17 +499,17 @@ HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO python3 tools/pack_train_clip.py \
 </details>
 
 <details>
-<summary><strong>Codebase map (72 files, 39,328 lines) and pytest suites</strong></summary>
+<summary><strong>Codebase map (74 files, 43,040 lines) and pytest suites</strong></summary>
 
 | Directory | Files | Lines | Contents |
 |---|---:|---:|---|
 | `asm/kernels/` | 8 | 4,224 | `gemm_avx2`, `gemm_q4`, `attention`, `winograd`, `decoder_nhwc`, `conv2d_im2col`, `norms_rope`, `math_avx2` |
 | `asm/models/` | 4 | 2,314 | `umt5_enc`, `wan_dit`, `wan_vae_dec`, `taehv_dec` |
 | `asm/sys/` | 5 | 1,378 | `linux_syscalls.inc`, `memory`, `start`, `threads`, `y4m` |
-| `asm/uefi/` + `asm/uefi_boot.asm` + `asm/ui_draw.inc` | 21 | 12,284 | `ui_draw.inc`, `uefi_pe.inc`, `uefi_sys`, `uefi_demo`, `uefi_tracker`, `uefi_audio_hda`, `uefi_ebs_{sys,disk,fat32,smp,ps2}`, `timing`, `uefi_gp104_probe` + `gp104_*.inc` |
-| `asm/gpu/` + `core.asm` + `gpu_core.asm` + `win64_gpu.asm` | 21 | 11,892 | `gpu_start`, `win32_ui`, `wan_dit_gpu`, `wan_train_gpu`, `lora`, `safetensors_{in,out}`, `wan_vae_{gpu,enc_gpu}`, `y4m_in`, `cuda_drv`, `win64_{pe,abi,sys}`, `sm61_*` |
+| `asm/uefi/` + `asm/uefi_boot.asm` + `asm/ui_draw.inc` | 22 | 14,842 | `ui_draw.inc`, `uefi_pe.inc`, `uefi_sys`, `uefi_demo`, `uefi_tracker`, `uefi_audio_hda`, `uefi_ebs_{sys,disk,fat32,smp,ps2}`, `timing`, `uefi_gp104_probe` + `gp104_*.inc` (incl. `gp104_train.inc`) |
+| `asm/gpu/` + `core.asm` + `gpu_core.asm` + `win64_gpu.asm` | 22 | 13,046 | `gpu_start`, `win32_ui`, `wan_dit_gpu`, `wan_train_gpu`, `lora`, `safetensors_{in,out}`, `wan_vae_{gpu,enc_gpu}`, `y4m_in`, `cuda_drv`, `win64_{pe,abi,sys}`, `sm61_*` (incl. `sm61_train_kernels.asm`) |
 | `asm/gpu/ptx/` | 13 | 7,236 | `gemm_fp16`, `gemm_w8a8`, `gemm_mxfp4_sm120`, `flash_attn_{fwd,bwd}`, `sage_attn_fwd`, `vae_conv3d`, `implicit`, `norms_{rope,bwd}`, `sampling`, `lora`, `adamw_lora` |
-| **Total** | **72** | **39,328** | **32,092 lines NASM (59 files) + 7,236 lines PTX (13 files)** |
+| **Total** | **74** | **43,040** | **35,804 lines NASM (61 files) + 7,236 lines PTX (13 files)** |
 
 Running tests:
 

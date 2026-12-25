@@ -500,6 +500,34 @@ Firmware BARs restored
                    "GR_CHANNEL_STOPPED", "Firmware BARs restored", "DIT_TOTAL_MS=4"):
         with pytest.raises(SystemExit):
             validate(dit_log.replace(marker, ""), "dit")
+    train_log = (r"[gp104] Auto-mode armed: self-disarmed \EFI\BOOT\BOOTX64.EFI" + "\n" +
+                 compute_log.replace("GP104_FW_CRC_OK", "GP104_FW_CRC_OK\nTRAIN_CFG_OK\nTRAIN_INPUT_OK")
+                 .replace("GR_CHANNEL_STOPPED", "TRAIN_ARENA_BASE=78E00000\nTRAIN_ARENA_END=BD000000\n"
+                          "TRAIN_WEIGHTS_OK\nTRAIN_INIT_OK\nTRAIN_START\n"
+                          "TRAIN_STEP=1 LOSS_E6=261245 GNORM_E6=412345 TRAIN_STEP_MS=11880\n"
+                          "TRAIN_STEP=2 LOSS_E6=240000 GNORM_E6=380000 TRAIN_STEP_MS=11750\n"
+                          "LORA_CRC32_MEM=DEADBEEF\nTRAIN_TOTAL_MS=24000\nTRAIN_OK\nGR_CHANNEL_STOPPED")
+                 .replace("[gp104] Cold reset",
+                          "LORA_OUT_BYTES=43831234 LORA_CRC32_DISK=DEADBEEF\nLORA_OUT.ST_OK\n[gp104] Cold reset"))
+    validate(train_log, "train")
+    for bad in (
+        train_log.replace("LORA_CRC32_DISK=DEADBEEF", "LORA_CRC32_DISK=CAFEBABE"),
+        train_log.replace("TRAIN_STEP=2", "TRAIN_STEP=3"),
+        train_log.replace("TRAIN_TOTAL_MS=24000", "TRAIN_TOTAL_MS=1"),
+        train_log.replace("TRAIN_STEP_MS=11880", "TRAIN_STEP_MS=0"),
+        train_log.replace("LORA_OUT.ST_OK", ""),
+        train_log.replace("TRAIN_OK", "TRAIN_NONFINITE"),
+    ):
+        with pytest.raises(SystemExit):
+            validate(bad, "train")
+    import json
+    from types import SimpleNamespace
+    from run_gp104_uefi_remote import _resolve_lora_rank
+    hdr = json.dumps({"diffusion_model.blocks.0.self_attn.q.lora_A.weight": {"shape": [8, 1536]}}).encode()
+    st_blob = struct.pack("<Q", len(hdr)) + hdr
+    assert _resolve_lora_rank(SimpleNamespace(rank=4, train_cfg=None, train_cfg_text="rank=8\n"), st_blob) == 4
+    assert _resolve_lora_rank(SimpleNamespace(rank=None, train_cfg=None, train_cfg_text="rank=8\n"), st_blob) == 8
+    assert _resolve_lora_rank(SimpleNamespace(rank=None, train_cfg=None, train_cfg_text=None), st_blob) == 8
     for bad in (dit_log.replace("DIT_STEP_MS=3", "DIT_STEP_MS=2"),
                 dit_log.replace("DIT_TOTAL_MS=4", "DIT_TOTAL_MS=3")):
         with pytest.raises(SystemExit):
@@ -636,7 +664,7 @@ def test_gp104_compute_image(tmp_path):
 
 
 def test_gp104_qmd_reuse(tmp_path):
-    """Exercise descriptor packing with non-unit Y/Z and all eight ABI slots."""
+    """Exercise descriptor packing with non-unit Y/Z, 24 ABI slots, SMEM align, and reset."""
     src = tmp_path / "qmd.asm"
     obj = relative(tmp_path / "qmd.o")
     exe = relative(tmp_path / "qmd")
@@ -654,12 +682,17 @@ SRC equ 0x200000
 %define GP104_UNIFIED
 %define GP104_LAYOUT_ONLY
 %include "uefi/gp104_compute.inc"
+section .text
+gp104_launch_qmd:
+    call gp104_pack_qmd
+    jmp output
 _start:
     lea r14,[mem]
     lea rsi,[vec_qmd]
     lea rdi,[qmd]
     mov ecx,768/4
     rep movsd
+    ; 1) Direct pack_qmd with 24 64-bit args, non-unit block.xyz/grid.xyz, 10240 SMEM
     lea rdi,[cbuf+8]
 %assign v 2
 %rep 6
@@ -669,7 +702,7 @@ _start:
 %endrep
     lea rdi,[cbuf+0x140]
     mov rax,0x1234567890000000
-%rep 8
+%rep 24
     stosq
     inc rax
 %endrep
@@ -678,13 +711,19 @@ _start:
     mov ecx,10240
     call gp104_pack_qmd
     call output
+    ; 2) Zero SMEM + regs=16
     xor eax,eax
     mov edx,16
     xor ecx,ecx
     call gp104_pack_qmd
     call output
+    ; 3) prepare_vec resets to 256x1x1 / 16x1x1
     call prepare_vec
     call output
+    ; 4) gp_launch_3d with block=(32,4,2), grid=(17,12,3), 14 args (adamw) & 2176->2304 SMEM
+    gp_launch_3d gemm_fp32_nt,17,12,3,32,4,2, 100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123
+    ; 5) gp_launch resets block.yz=1 and grid.z=1 cleanly
+    gp_launch adamw,64,1,256, 1,2,3,4,5,6,7,8,9,10,11,12,13,14
     mov eax,60
     xor edi,edi
     syscall
@@ -699,17 +738,33 @@ output:
     local_tool("nasm", "-f", "elf64", "-Iasm/", "-Werror", relative(src), "-o", obj)
     local_tool("ld", "-o", exe, obj)
     data = local_tool(exe)
-    assert len(data) == 3 * 768
+    assert len(data) == 5 * 768
     assert struct.unpack_from("<I", data, 32) == (0x1200,)
     assert struct.unpack_from("<3I", data, 48) == (5, 6, 7)
     assert struct.unpack_from("<3H", data, 74) == (2, 3, 4)
     assert struct.unpack_from("<6I", data, 264) == (2, 3, 4, 5, 6, 7)
-    assert struct.unpack_from("<8Q", data, 256+0x140) == tuple(range(0x1234567890000000, 0x1234567890000008))
+    assert struct.unpack_from("<24Q", data, 256+0x140) == tuple(range(0x1234567890000000, 0x1234567890000018))
     for offset, smem, regs in ((0, 10240, 96), (768, 0, 16), (1536, 0, 16)):
         assert struct.unpack_from("<I", data, offset+68) == (smem,)
         assert data[offset+119] >> 3 == bool(smem)
         assert data[offset+123] == regs
     assert struct.unpack_from("<6I", data, 1536+264) == (256, 1, 1, 16, 1, 1)
+    # Check frame 4: gp_launch_3d (24 args, block=(32,4,2), grid=(17,12,3), SMEM 2176->2304)
+    off4 = 3 * 768
+    assert struct.unpack_from("<3I", data, off4+48) == (17, 12, 3)
+    assert struct.unpack_from("<3H", data, off4+74) == (32, 4, 2)
+    assert struct.unpack_from("<6I", data, off4+264) == (32, 4, 2, 17, 12, 3)
+    assert struct.unpack_from("<24Q", data, off4+256+0x140) == tuple(range(100, 124))
+    assert struct.unpack_from("<I", data, off4+68) == (2304,)
+    assert data[off4+119] >> 3 == 1 and data[off4+123] == 32
+    # Check frame 5: gp_launch (14 args adamw, block.yz and grid.z reset to 1, SMEM=0)
+    off5 = 4 * 768
+    assert struct.unpack_from("<3I", data, off5+48) == (64, 1, 1)
+    assert struct.unpack_from("<3H", data, off5+74) == (256, 1, 1)
+    assert struct.unpack_from("<6I", data, off5+264) == (256, 1, 1, 64, 1, 1)
+    assert struct.unpack_from("<14Q", data, off5+256+0x140) == tuple(range(1, 15))
+    assert struct.unpack_from("<I", data, off5+68) == (0,)
+    assert data[off5+119] >> 3 == 0 and data[off5+123] == 36
 
 
 def test_gp104_vec_oracle(tmp_path):
@@ -792,3 +847,290 @@ def test_gp104_fw_slots():
             assert zlib.crc32(blob) == checksum
         with pytest.raises(ValueError):
             verify(bytes(size), row)
+
+
+def test_gp104_train_arena_cfg_and_safetensors(tmp_path):
+    """Test TRAIN.CFG defaults/parser, 32-bit Training Arena layout, Kaiming init, and 900-key safetensors."""
+    import json
+    import sys
+
+    src = tmp_path / "train_layout.asm"
+    obj = relative(tmp_path / "train_layout.o")
+    exe = relative(tmp_path / "train_layout")
+    src.write_text(r"""
+bits 64
+default rel
+global _start
+section .bss
+seq: resd 1
+latent_count: resd 1
+alignb 16
+hdr_buf: resb 256*1024
+layer_buf: resb 4*1024*1024
+out_summary: resd 128
+section .rodata
+cfg_sample:
+    db '# comment line',10
+    db 'steps = 5',13,10
+    db 'rank=16',10
+    db 'alpha_e6 = 16000000',10
+    db 'lr_e6=250',10
+    db 'wd_e6=10000',10
+    db 'clip_e6=1000000',10
+    db 'shift_e6=3000000',10
+    db 'fixed_t_e6=500000',10
+    db 'seed=42',10
+cfg_sample_len equ $ - cfg_sample
+%define GP104_LAYOUT_ONLY 1
+%include "uefi/gp104_train.inc"
+section .text
+_start:
+    ; 1) Verify defaults finalize floats even without TRAIN.CFG
+    call gt_cfg_defaults
+    mov eax,[gt_steps]
+    mov [out_summary+0],eax
+    mov eax,[gt_lr_f]
+    mov [out_summary+4],eax
+    mov eax,[gt_alpha_f]
+    mov [out_summary+8],eax
+    mov eax,[gt_scale_f]
+    mov [out_summary+12],eax
+
+    ; 2) Parse TRAIN.CFG overrides
+    lea rsi,[cfg_sample]
+    mov ecx,cfg_sample_len
+    call gt_parse_cfg
+    mov eax,[gt_steps]
+    mov [out_summary+16],eax
+    mov eax,[gt_rank]
+    mov [out_summary+20],eax
+    mov eax,[gt_lr_f]
+    mov [out_summary+24],eax
+    mov eax,[gt_fixed_t_f]
+    mov [out_summary+28],eax
+    mov eax,[gt_seed]
+    mov [out_summary+32],eax
+
+    ; 3) Verify arena fits inside 32-bit PD1[1..7] for max F=1 (seq=1560, weights end=0x78E00000)
+    mov dword [seq],1560
+    mov dword [latent_count],1560*64
+    mov eax,0x78E00000
+    call gt_init_arena
+    jc .fail
+    mov eax,[gt_arena_base]
+    mov [out_summary+36],eax
+    mov eax,[gt_arena_end]
+    mov [out_summary+40],eax
+    mov eax,[gt_n_params]
+    mov [out_summary+44],eax
+    mov eax,[gt_va_master]
+    mov [out_summary+48],eax
+    mov eax,[gt_va_grad]
+    mov [out_summary+52],eax
+    mov eax,[gt_va_m]
+    mov [out_summary+56],eax
+    mov eax,[gt_va_v]
+    mov [out_summary+60],eax
+    mov eax,[gt_va_ckpt]
+    mov [out_summary+64],eax
+    mov eax,[gt_va_d_k]
+    mov [out_summary+68],eax
+    mov eax,[gt_va_d_v]
+    mov [out_summary+72],eax
+    mov eax,[gt_va_d_o]
+    mov [out_summary+76],eax
+    mov eax,[gt_va_scalar]
+    mov [out_summary+80],eax
+
+    ; 4) Verify small seq < 512 (seq=390) still gives d_k / d_v >= 512*1536*4 bytes
+    mov dword [seq],390
+    mov dword [latent_count],390*64
+    mov eax,0x78E00000
+    call gt_init_arena
+    jc .fail
+    mov eax,[gt_va_d_k]
+    mov [out_summary+84],eax
+    mov eax,[gt_va_d_v]
+    mov [out_summary+88],eax
+    mov eax,[gt_va_ck_raw]
+    mov [out_summary+92],eax
+
+    ; 5) Restore seq=1560 and verify gt_init_layer_master + gt_build_st_header
+    mov dword [seq],1560
+    mov dword [latent_count],1560*64
+    mov eax,0x78E00000
+    call gt_init_arena
+    jc .fail
+    mov qword [gt_rng_state],42
+    lea rdi,[layer_buf]
+    call gt_init_layer_master
+    mov [out_summary+96],ecx    ; bytes written for 1 layer
+    ; Sample 4 values from gt_sample_t
+    call gt_sample_t
+    mov eax,[gt_cur_t_f]
+    mov [out_summary+100],eax
+    call gt_sample_t
+    mov eax,[gt_cur_t_f]
+    mov [out_summary+104],eax
+
+    lea rdi,[hdr_buf]
+    call gt_build_st_header
+    mov [out_summary+108],eax   ; 8 + header_len
+    mov rbx,rax
+
+    ; Write out_summary (128 dwords = 512 bytes) + gt_adapters (300*32 = 9600 bytes)
+    ; + layer_buf (first 16384 bytes) + hdr_buf (rbx bytes)
+    lea rsi,[out_summary]
+    mov edx,512
+    call write_all
+    lea rsi,[gt_adapters]
+    mov edx,GT_ADAPTERS * GT_ENT_SIZE
+    call write_all
+    lea rsi,[layer_buf]
+    mov edx,16384
+    call write_all
+    lea rsi,[hdr_buf]
+    mov rdx,rbx
+    call write_all
+
+    mov eax,60
+    xor edi,edi
+    syscall
+.fail:
+    mov eax,60
+    mov edi,1
+    syscall
+
+write_all:
+    test rdx,rdx
+    jz .wdone
+    mov eax,1
+    mov edi,1
+    syscall
+    test rax,rax
+    jle .fail_w
+    add rsi,rax
+    sub rdx,rax
+    jmp write_all
+.wdone:
+    ret
+.fail_w:
+    mov eax,60
+    mov edi,2
+    syscall
+""")
+    local_tool("nasm", "-f", "elf64", "-Iasm/", "-Werror", relative(src), "-o", obj)
+    local_tool("ld", "-static", "-nostdlib", "-o", exe, obj)
+    raw = local_tool(exe)
+
+    # Unpack summary
+    def u32(idx):
+        return struct.unpack_from("<I", raw, idx * 4)[0]
+
+    def f32(idx):
+        return struct.unpack_from("<f", raw, idx * 4)[0]
+
+    # 1) Defaults finalized
+    assert u32(0) == 10
+    assert abs(f32(1) - 2e-4) < 1e-9
+    assert abs(f32(2) - 16.0) < 1e-6
+    assert abs(f32(3) - 1.0) < 1e-6
+
+    # 2) Parsed TRAIN.CFG
+    assert u32(4) == 5 and u32(5) == 16 and u32(8) == 42
+    assert abs(f32(6) - 2.5e-4) < 1e-9
+    assert abs(f32(7) - 0.5) < 1e-6
+
+    # 3) Arena bounds & alignment for max F=1 (seq=1560)
+    arena_base, arena_end, n_params = u32(9), u32(10), u32(11)
+    assert arena_base == 0x78E00000
+    assert arena_end < 0xD0000000  # comfortably fits inside 32-bit PD1[1..7] (< 3.5 GiB)
+    assert n_params == 30 * (8 * (1536 + 1536) + 2 * (1536 + 8960)) * 16 == 21_872_640
+    va_master, va_grad, va_m, va_v, va_ckpt = u32(12), u32(13), u32(14), u32(15), u32(16)
+    for va in (va_master, va_grad, va_m, va_v, va_ckpt, u32(17), u32(18), u32(19), u32(20)):
+        assert va % 256 == 0
+    assert va_grad - va_master >= n_params * 4
+    assert va_m - va_grad >= n_params * 4
+    assert va_v - va_m >= n_params * 4
+    assert va_ckpt - va_v >= n_params * 4
+    assert u32(20) + 256 == arena_end
+
+    # 4) Small seq < 512 still allocates >= 512*1536*4 bytes for d_k and d_v
+    small_dk, small_dv, small_ck_raw = u32(21), u32(22), u32(23)
+    assert small_dv - small_dk >= 512 * 1536 * 4
+    assert small_ck_raw - small_dv >= 512 * 1536 * 4
+
+    # 5) Layer master init + gt_sample_t
+    layer_bytes = u32(24)
+    assert layer_bytes == (n_params // 30) * 4
+    t0, t1 = f32(25), f32(26)
+    assert 0.0 < t0 < 1.0 and 0.0 < t1 < 1.0 and t0 != t1
+
+    # Check 300 adapters table
+    adapters_off = 512
+    seen_w = set()
+    for i in range(300):
+        w_idx, in_d, out_d, a_va, b_va, da_va, db_va, pad = struct.unpack_from(
+            "<8I", raw, adapters_off + i * 32
+        )
+        assert w_idx not in seen_w and pad == 0
+        seen_w.add(w_idx)
+        assert b_va - a_va == in_d * 16 * 4
+        assert da_va - va_grad == a_va - va_master
+        assert db_va - va_grad == b_va - va_master
+    assert len(seen_w) == 300
+
+    # Check first layer Kaiming uniform A bounds (|A| <= 1/sqrt(1536), nonzero)
+    layer_sample = struct.unpack_from("<4096f", raw, 512 + 300 * 32)
+    lim = 1.0 / (1536 ** 0.5)
+    assert max(abs(x) for x in layer_sample) <= lim + 1e-6
+    assert any(abs(x) > lim * 0.5 for x in layer_sample)
+
+    # Check 900-key .safetensors header + assemble real file & run verify_lora_comfy.py
+    hdr_total = u32(27)
+    hdr_raw = raw[512 + 300 * 32 + 16384:]
+    assert len(hdr_raw) == hdr_total
+    hdr_len, = struct.unpack_from("<Q", hdr_raw, 0)
+    assert hdr_len + 8 == hdr_total and hdr_len % 16 == 0
+    meta = json.loads(hdr_raw[8:].decode("utf-8"))
+    assert len(meta) == 900
+    st_path = tmp_path / "uefi_exported.safetensors"
+    with st_path.open("wb") as f:
+        f.write(hdr_raw)
+        f.write(b"\x00\x3c" * n_params)  # FP16 1.0 placeholder weights
+        f.write(struct.pack("<300f", *([16.0] * 300)))
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "tools/verify_lora_comfy.py"), str(st_path)],
+        capture_output=True, text=True, check=True,
+    )
+    assert "OK" in res.stdout and "900" in res.stdout
+
+
+def test_gp104_train_uefi_pic_invariants():
+    """Guard against flat-PE32+ PIC hazards in gp104_train.inc (no base relocs)."""
+    import re
+    src = (ROOT / "asm/uefi/gp104_train.inc").read_text(encoding="utf-8")
+    labels = set(re.findall(r"^([A-Za-z_][A-Za-z0-9_]*):", src, re.M))
+    labels.update({"d_weights", "d_pos", "d_scratch", "d_freq128"})
+    regs = {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+        "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+    }
+    bad_pic = []
+    bad_show = []
+    for lineno, line in enumerate(src.splitlines(), 1):
+        code = line.split(";", 1)[0].strip()
+        if not code or code.endswith(":"):
+            continue
+        if re.match(r"^show\s+'[^']+',\s*(eax|rax|ax|al)\b", code, re.I):
+            bad_show.append(f"L{lineno}: {code}")
+        for m in re.finditer(r"\[([^\]]+)\]", code):
+            expr = re.sub(r"0x[0-9a-fA-F]+", "", m.group(1))
+            if "+" in expr or "*" in expr:
+                toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)
+                if any(t in labels for t in toks) and any(t.lower() in regs for t in toks):
+                    bad_pic.append(f"L{lineno}: {code}")
+    assert not bad_pic, f"Non-RIP-relative [symbol+reg] in PE32+ code: {bad_pic}"
+    assert not bad_show, f"show macro clobbers al before printing eax: {bad_show}"

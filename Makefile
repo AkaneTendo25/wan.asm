@@ -1,7 +1,7 @@
 CORE_SOURCES = $(wildcard asm/kernels/*.asm asm/models/*.asm asm/sys/*.asm asm/sys/*.inc)
 UEFI_COMMON_SOURCES = $(CORE_SOURCES) asm/ui_draw.inc examples/hypernova.mod \
     $(filter-out asm/uefi/uefi_gp104_probe.asm,$(wildcard asm/uefi/*.asm)) asm/uefi/uefi_pe.inc
-GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sass_sm61.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
+GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
 
 all: build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/sm61_kernels.cubin
 build/core.o: asm/core.asm $(CORE_SOURCES)
@@ -11,7 +11,7 @@ build/libwan_kernels.so: build/core.o
 	ld -shared -z text -z noexecstack -o $@ $<
 build/wan.asm.bin: build/core.o
 	ld -static -nostdlib -z noexecstack -s -o $@ $<
-build/BOOTX64.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES) asm/uefi/uefi_gp104_probe.asm $(wildcard asm/uefi/gp104*.inc) asm/gpu/sm61_kernels.asm asm/gpu/sass_sm61.inc
+build/BOOTX64.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES) asm/uefi/uefi_gp104_probe.asm $(wildcard asm/uefi/gp104*.inc) asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror $< -o $@
 
@@ -19,7 +19,7 @@ build/BOOTX64_UEFI_BS.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES)
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror -DUEFI_BS $< -o $@
 
-build/BOOTX64_GP104.EFI: asm/uefi/uefi_gp104_probe.asm asm/uefi/gp104_pascal.inc asm/uefi/gp104_fw.inc asm/uefi/gp104_acr.inc asm/uefi/gp104_compute.inc asm/uefi/gp104_gr.inc asm/uefi/uefi_pe.inc asm/gpu/sm61_kernels.asm asm/gpu/sass_sm61.inc
+build/BOOTX64_GP104.EFI: asm/uefi/uefi_gp104_probe.asm asm/uefi/gp104_pascal.inc asm/uefi/gp104_fw.inc asm/uefi/gp104_acr.inc asm/uefi/gp104_compute.inc asm/uefi/gp104_gr.inc asm/uefi/uefi_pe.inc asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror $< -o $@
 
@@ -49,9 +49,9 @@ build/wan_gpu.exe: asm/win64_gpu.asm asm/gpu_core.asm $(CORE_SOURCES) $(GPU_HOST
 	nasm -f bin -Iasm/ -Werror -DWIN64 -DGPU_EXE $< -o $@
 
 # Standalone Pascal text and CUDA Driver wrapper. No PTX dependencies.
-build/sm61_kernels.bin build/sm61_kernels.map &: asm/gpu/sm61_kernels.asm asm/gpu/sass_sm61.inc
+build/sm61_kernels.bin build/sm61_kernels.map &: asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror -DMAPFILE=build/sm61_kernels.map $< -o build/sm61_kernels.bin
 
-build/sm61_kernels.cubin: build/sm61_kernels.bin build/sm61_kernels.map asm/gpu/sm61_kernels.asm tools/pack_cubin_sm61.py
-	python3 tools/pack_cubin_sm61.py $(wordlist 1,3,$^) $@
+build/sm61_kernels.cubin: build/sm61_kernels.bin build/sm61_kernels.map asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm tools/pack_cubin_sm61.py
+	python3 tools/pack_cubin_sm61.py build/sm61_kernels.bin build/sm61_kernels.map asm/gpu/sm61_kernels.asm $@

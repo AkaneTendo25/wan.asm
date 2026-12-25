@@ -160,6 +160,8 @@ dispatch_vec:
     jnz .failed
     line 'SM61_COMPUTE_VEC_ADD_OK'
 %ifdef GP104_UNIFIED
+    cmp byte [gp_train_mode],0
+    jne gp104_train_run
     jmp gp104_dit_run
 %endif
     ret
@@ -174,12 +176,14 @@ qmd: resb 256
 cbuf: resb 512
 section .text
 ; eax=program byte offset, edx=registers, ecx=static shared bytes.
-; cbuf contains block.xyz, grid.xyz and up to eight 64-bit arguments.
-; QMDV02_01 MW(561:544) is in bytes, MW(991:984) is per thread.
+; cbuf contains block.xyz, grid.xyz and up to 24 64-bit arguments (0x140..0x1FF).
+; QMDV02_01 MW(561:544) is in bytes (256-byte granularity), MW(991:984) is per thread.
 ; Pascal has no L1_CONFIGURATION field. Keep global caching (bit 134)
 ; and cache invalidations from the compute probe template. Reserve barrier slot 0.
 gp104_pack_qmd:
     mov [qmd+8*4],eax
+    add ecx,255
+    and ecx,-256
     mov [qmd+17*4],ecx
     mov [qmd+30*4+3],dl
     test ecx,ecx
@@ -202,11 +206,72 @@ gp104_pack_qmd:
     rep movsd
     ret
 
+; Full 3D grid/block launch ABI supporting up to 24 64-bit arguments in cbuf[0x140..0x1FF].
+; Explicit dimension writes guarantee no stale block.yz / grid.z carry-over across launches.
+%macro gp_launch_3d 7-31
+    %if (%0 - 7) > 24
+        %error gp_launch_3d exceeds 24 QMD ABI arguments
+    %endif
+    mov eax,%2
+    mov [cbuf+20],eax
+    mov eax,%3
+    mov [cbuf+24],eax
+    mov eax,%4
+    mov [cbuf+28],eax
+    mov eax,%5
+    mov [cbuf+8],eax
+    mov eax,%6
+    mov [cbuf+12],eax
+    mov eax,%7
+    mov [cbuf+16],eax
+    %rotate 7
+    %assign argno 0
+    %rep %0-7
+        mov eax,%1
+        mov [cbuf+0x140+8*argno],rax
+        %rotate 1
+        %assign argno argno+1
+    %endrep
+    mov eax,%1 %+ _sm61-vec_add_sm61
+    mov edx,%1 %+ _sm61_regs
+    mov ecx,%1 %+ _sm61_shared
+    call gp104_launch_qmd
+%endmacro
+
+; 2D grid / 1D block convenience wrapper (resets grid.z=block.y=block.z=1, up to 24 args).
+%macro gp_launch 4-28
+    %if (%0 - 4) > 24
+        %error gp_launch exceeds 24 QMD ABI arguments
+    %endif
+    mov eax,%2
+    mov [cbuf+20],eax
+    mov eax,%3
+    mov [cbuf+24],eax
+    mov dword [cbuf+28],1
+    mov eax,%4
+    mov [cbuf+8],eax
+    mov dword [cbuf+12],1
+    mov dword [cbuf+16],1
+    %rotate 4
+    %assign argno 0
+    %rep %0-4
+        mov eax,%1
+        mov [cbuf+0x140+8*argno],rax
+        %rotate 1
+        %assign argno argno+1
+    %endrep
+    mov eax,%1 %+ _sm61-vec_add_sm61
+    mov edx,%1 %+ _sm61_regs
+    mov ecx,%1 %+ _sm61_shared
+    call gp104_launch_qmd
+%endmacro
+
 %ifndef GP104_LAYOUT_ONLY
 section .bss
 gp_put: resd 1
 dispatch_rsp: resq 1
 dispatch_id: resd 1
+dispatch_t0: resq 1
 section .data
 bulk_pb:
     dd INC4(0,1),0xc1b5
@@ -288,7 +353,13 @@ gp_submit:
     mov [r12+VA_USER+0x8c],eax
     mfence
     mov eax,[r15]
-    mov ecx,500000000
+    push rdx
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    mov [dispatch_t0],rax
+    pop rdx
+    mov rcx,4000000000
 .wait:
     pause
     cmp dword [r14+SEM+64],0xc1c0beef
@@ -298,8 +369,21 @@ gp_submit:
     mov eax,[r15+0x259c]
     or eax,[r15+0x400108]
     jnz gp_dispatch_error
+    mov rax,[tsc_ms]
+    test rax,rax
+    jz .again
+    push rdx
+    imul rax,60000
+    mov rdi,rax
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    sub rax,[dispatch_t0]
+    pop rdx
+    cmp rax,rdi
+    jae gp_dispatch_error
 .again:
-    dec ecx
+    dec rcx
     jnz .wait
     jmp gp_dispatch_error
 .done:
@@ -312,5 +396,6 @@ gp_dispatch_error:
     show 'GP_GET=',[r14+USERD+0x88]
     jmp dispatch_vec.failed
 %include "uefi/gp104_dit.inc"
+%include "uefi/gp104_train.inc"
 %endif
 %endif

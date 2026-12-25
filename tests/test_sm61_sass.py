@@ -12,7 +12,21 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("asm/gpu/sm61_kernels.asm")
-NV = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin\nvdisasm.exe")
+
+
+def _find_nvdisasm():
+    env = os.getenv("NVDISASM")
+    if env:
+        return env
+    found = shutil.which("nvdisasm")
+    if found:
+        return found
+    cuda_path = os.getenv("CUDA_PATH")
+    if cuda_path:
+        cand = Path(cuda_path) / "bin" / ("nvdisasm.exe" if os.name == "nt" else "nvdisasm")
+        if cand.is_file():
+            return str(cand)
+    return "nvdisasm"
 
 
 def run(*cmd):
@@ -36,11 +50,13 @@ def assemble(src, dst, symbols=None):
 
     if symbols:
         cmd.append("-DMAPFILE=" + path(symbols))
+    if src.is_absolute():
+        cmd.append("-I" + path(src.parent) + "/")
     run(*cmd, "-f", "bin", "-Iasm/", "-Werror", path(src), "-o", path(dst))
 
 
 def disassemble(raw):
-    listing = run(os.getenv("NVDISASM", str(NV) if NV.exists() else "nvdisasm"), "-b", "SM61", raw)
+    listing = run(_find_nvdisasm(), "-b", "SM61", raw)
     assert not re.search(r"INVALID|UNKNOWN|\?", listing, re.I)
     lines = {
         int(pc, 16): ins for pc, ins in re.findall(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;", listing)
@@ -69,7 +85,10 @@ def test_sm61_text(binary):
     (offset,) = struct.unpack_from("<Q", blob, 40)
     sections = list(struct.iter_unpack("<IIQQQQIIQQ", blob[offset:]))
     start = sections[1][4]
-    names = re.findall(r"^kernel (\w+),", (ROOT / SOURCE).read_text(), re.M)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import pack_cubin_sm61
+
+    names = [spec[0] for spec in pack_cubin_sm61.collect_specs(ROOT / SOURCE)]
     required = {
         "gemm_w8a8_sm61": "IDP.4A.S8.S8",
         "flash_attn_fwd_sm61": "MUFU.EX2",
@@ -146,6 +165,138 @@ SASS_END
         "LDG.E.128",
     ):
         assert op in body
+
+
+def test_pack_cubin_include_and_validation(tmp_path):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import pack_cubin_sm61
+
+    inc = tmp_path / "extra_kernels.asm"
+    inc.write_text(
+        """kernel extra_k_sm61,2,12,1024
+ movr(0,ZR)
+ stg(0,2,4,0)
+ finish
+""",
+        encoding="utf-8",
+    )
+    main = tmp_path / "main_kernels.asm"
+    main.write_text(
+        """%include "gpu/sass_sm61.inc"
+%ifdef MAPFILE
+[map symbols MAPFILE]
+%endif
+%macro kernel 4
+ %1:
+ SASS_BEGIN
+%endmacro
+%macro finish 0
+ quit
+ SASS_END
+%endmacro
+kernel base_k_sm61,1,8,0
+ movr(0,ZR)
+ finish
+%include "extra_kernels.asm"
+""",
+        encoding="utf-8",
+    )
+    raw, symbols = tmp_path / "m.bin", tmp_path / "m.map"
+    assemble(main, raw, symbols)
+    specs = pack_cubin_sm61.collect_specs(main, include_dirs=(ROOT / "asm", tmp_path))
+    assert [s[0] for s in specs] == ["base_k_sm61", "extra_k_sm61"]
+    ks = list(pack_cubin_sm61.entries(raw.read_bytes(), symbols.read_text(), specs))
+    assert len(ks) == 2
+    assert pack_cubin_sm61.cubin(ks)[:4] == b"\x7fELF"
+
+    # Reject SMEM > 48 KiB
+    bad_smem = [(specs[0][0], 1, 8, 49153), specs[1]]
+    with pytest.raises(ValueError, match="shared"):
+        list(pack_cubin_sm61.entries(raw.read_bytes(), symbols.read_text(), bad_smem))
+
+    # Reject argc > 24
+    bad_argc = [(specs[0][0], 25, 8, 0), specs[1]]
+    with pytest.raises(ValueError, match="argc"):
+        list(pack_cubin_sm61.entries(raw.read_bytes(), symbols.read_text(), bad_argc))
+
+    # Reject under-declared register count (extra_k_sm61 uses R2..R3 for 64-bit STG addr)
+    bad_regs = [specs[0], (specs[1][0], 2, 2, 1024)]
+    with pytest.raises(ValueError, match="regs"):
+        list(pack_cubin_sm61.entries(raw.read_bytes(), symbols.read_text(), bad_regs))
+
+    # Hex shared memory literal, %if 0 skipped %include, and ISETP/FSETP cmp-masked reg check
+    hex_src = tmp_path / "hex_and_if0.asm"
+    hex_src.write_text(
+        """%include "gpu/sass_sm61.inc"
+%ifdef MAPFILE
+[map symbols MAPFILE]
+%endif
+%macro kernel 4
+ %1:
+ SASS_BEGIN
+%endmacro
+%macro finish 0
+ quit
+ SASS_END
+%endmacro
+%if 0
+%include "does_not_exist_disabled.asm"
+kernel skipped_k_sm61,1,8,0
+ finish
+%endif
+kernel hex_k_sm61,1,8,0xC000 ; 48 KiB hex literal
+ iset(0,20,1,1)
+ fset(1,19,2,3)
+ finish
+""",
+        encoding="utf-8",
+    )
+    hex_raw, hex_sym = tmp_path / "hex.bin", tmp_path / "hex.map"
+    assemble(hex_src, hex_raw, hex_sym)
+    hex_specs = pack_cubin_sm61.collect_specs(hex_src, include_dirs=(ROOT / "asm", tmp_path))
+    assert hex_specs == [("hex_k_sm61", 1, 8, 0xC000)]
+    with pytest.raises(ValueError, match="uses at least 21 regs"):
+        list(pack_cubin_sm61.entries(hex_raw.read_bytes(), hex_sym.read_text(), hex_specs))
+    ok_hex = list(
+        pack_cubin_sm61.entries(hex_raw.read_bytes(), hex_sym.read_text(), [("hex_k_sm61", 1, 21, 0xC000)])
+    )
+    assert ok_hex[0][3] == 49152
+
+    # %if 1 / %elif 0 / %else / %endif and negative-immediate addi(0, 20, -1) reg tracking
+    branch_src = tmp_path / "branch_addi.asm"
+    branch_src.write_text(
+        """%include "gpu/sass_sm61.inc"
+%ifdef MAPFILE
+[map symbols MAPFILE]
+%endif
+%macro kernel 4
+ %1:
+ SASS_BEGIN
+%endmacro
+%macro finish 0
+ quit
+ SASS_END
+%endmacro
+%if 1
+kernel taken_k_sm61,1,8,0
+ addi(0,20,-1)
+ finish
+%elif 0
+kernel elif_k_sm61,1,8,0
+ finish
+%else
+kernel else_k_sm61,1,8,0
+ finish
+%endif
+""",
+        encoding="utf-8",
+    )
+    br_raw, br_sym = tmp_path / "br.bin", tmp_path / "br.map"
+    assemble(branch_src, br_raw, br_sym)
+    br_specs = pack_cubin_sm61.collect_specs(branch_src, include_dirs=(ROOT / "asm", tmp_path))
+    assert br_specs == [("taken_k_sm61", 1, 8, 0)]
+    with pytest.raises(ValueError, match="uses at least 21 regs"):
+        list(pack_cubin_sm61.entries(br_raw.read_bytes(), br_sym.read_text(), br_specs))
 
 
 @pytest.mark.skipif(os.getenv("WAN_SM61_REMOTE") != "1", reason="remote GPU opt-in")

@@ -402,9 +402,19 @@ gp_try_dit:
     xor eax,eax
     ret
 
-; Fixed four-step DiT autotest preset. A short prompt is zero-padded to 512 rows.
+; Fixed four-step DiT autotest preset. If \TRAIN.DAT is present, switch to bare-metal LoRA training.
 gp_load_auto:
     sub rsp,40
+    lea r8,[gt_dat_name]
+    mov r9d,1
+    call open_file
+    test rax,rax
+    jnz .dit_auto
+    mov rcx,[file]
+    call [rcx+16]
+    add rsp,40
+    jmp gp_load_train
+.dit_auto:
     mov qword [wbin_ptr],-1
     xor ecx,ecx
     mov edx,2

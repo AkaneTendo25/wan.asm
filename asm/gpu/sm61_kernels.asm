@@ -887,4 +887,5 @@ kernel ordered_attn_sm61,8,96,768
  fmul(19,19,24)
  stg(18,10,5,0)
  finish
+%include "gpu/sm61_train_kernels.asm"
 %endif
