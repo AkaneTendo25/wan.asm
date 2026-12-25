@@ -1,0 +1,205 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+
+// Grid (rows, 2*ceil(K/64)), 32 threads. One UE8M0 scale per warp.
+// Slots: half input, packed output, scale output, K.
+.visible .entry quant_act_mxfp4(.param .align 8 .b8 args[32])
+{
+.reg .b64 x,q,s,ptr;
+.reg .b32 row,k,block,lane,i,j,e,t;
+.reg .b16 h;
+.reg .b8 pair;
+.reg .f32 a,b,peak,tmp;
+.reg .pred p;
+ld.param.u64 x,[args];
+ld.param.u64 q,[args+8];
+ld.param.u64 s,[args+16];
+ld.param.u32 k,[args+24];
+mov.u32 row,%ctaid.x;
+mov.u32 block,%ctaid.y;
+mov.u32 lane,%laneid;
+mov.u32 t,%nctaid.y;
+mad.lo.u32 j,row,t,block;
+mad.lo.u32 i,block,32,lane;
+setp.lt.u32 p,i,k;
+mad.lo.u32 i,row,k,i;
+mad.wide.u32 ptr,i,2,x;
+mov.b16 h,0;
+@p ld.global.b16 h,[ptr];
+cvt.f32.f16 a,h;
+abs.f32 peak,a;
+shfl.sync.bfly.b32 tmp,peak,16,31,0xffffffff;
+max.f32 peak,peak,tmp;
+shfl.sync.bfly.b32 tmp,peak,8,31,0xffffffff;
+max.f32 peak,peak,tmp;
+shfl.sync.bfly.b32 tmp,peak,4,31,0xffffffff;
+max.f32 peak,peak,tmp;
+shfl.sync.bfly.b32 tmp,peak,2,31,0xffffffff;
+max.f32 peak,peak,tmp;
+shfl.sync.bfly.b32 tmp,peak,1,31,0xffffffff;
+max.f32 peak,peak,tmp;
+// FP16 nonzero values are normal in FP32. Use scale 1 for zero blocks.
+mov.b32 e,peak;
+shr.u32 e,e,23;
+setp.eq.u32 p,e,0;
+sub.u32 e,e,2;
+@p mov.u32 e,127;
+mad.wide.u32 ptr,j,1,s;
+setp.eq.u32 p,lane,0;
+@p st.global.u8 [ptr],e;
+sub.u32 t,254,e;
+shl.b32 t,t,23;
+mul.f32 a,a,t;
+shfl.sync.bfly.b32 b,a,1,31,0xffffffff;
+and.b32 t,lane,1;
+setp.ne.u32 p,t,0;
+@p ret;
+cvt.rn.satfinite.e2m1x2.f32 pair,b,a;
+shr.u32 lane,lane,1;
+mad.lo.u32 i,j,16,lane;
+mad.wide.u32 ptr,i,1,q;
+st.global.b8 [ptr],pair;
+ret;
+}
+
+// Grid (ceil(N/8), ceil(M/16)), 32 threads. Same slots as W8A8 NT.
+// Each quad supplies two A rows and one B column. Each lane loads
+// eight consecutive nibbles per K half. Clamp only input tail rows.
+.visible .entry gemm_mxfp4_nt(.param .align 8 .b8 args[104])
+{
+.reg .b64 A,B,C,S,T,bias,gate,res,pa,pb,ps,pt,ptr,off;
+.reg .b32 M,N,K,flags,m,n,i,j,r,u,v,w,lane,quad,stride,count;
+.reg .b32 a<4>,b<2>,sa,sb;
+.reg .f32 d<4>,f,g;
+.reg .b16 h;
+.reg .pred p,hasbias,gelu,silu,gated,addres,fp32;
+ld.param.u64 A,[args];
+ld.param.u64 B,[args+8];
+ld.param.u64 C,[args+16];
+ld.param.u32 M,[args+24];
+ld.param.u32 N,[args+32];
+ld.param.u32 K,[args+40];
+ld.param.u32 flags,[args+56];
+ld.param.u64 bias,[args+64];
+ld.param.u64 gate,[args+72];
+ld.param.u64 res,[args+80];
+ld.param.u64 S,[args+88];
+ld.param.u64 T,[args+96];
+mov.u32 lane,%laneid;
+shr.u32 quad,lane,2;
+and.b32 lane,lane,3;
+mov.u32 m,%ctaid.y;
+mad.lo.u32 m,m,16,quad;
+mov.u32 n,%ctaid.x;
+mul.lo.u32 n,n,8;
+add.u32 j,n,quad;
+mad.lo.u32 n,lane,2,n;
+add.u32 count,K,63;
+shr.u32 count,count,6;
+shl.b32 stride,count,5;
+sub.u32 u,M,1;
+min.u32 i,m,u;
+add.u32 r,m,8;
+min.u32 r,r,u;
+sub.u32 u,N,1;
+min.u32 j,j,u;
+shl.b32 v,lane,2;
+mad.lo.u32 u,i,stride,v;
+mad.lo.u32 w,r,stride,v;
+mad.lo.u32 v,j,stride,v;
+mad.wide.u32 pa,u,1,A;
+mad.wide.u32 off,w,1,A;
+mad.wide.u32 pb,v,1,B;
+// Scale selector {0,0}: quad lanes 0 and 1 supply A rows +0,+8,
+// lane 0 supplies B. Low two bytes are the two K blocks.
+and.b32 u,lane,1;
+setp.ne.u32 p,u,0;
+selp.u32 i,r,i,p;
+shl.b32 v,count,1;
+mul.lo.u32 i,i,v;
+mul.lo.u32 j,j,v;
+mad.wide.u32 ps,i,1,S;
+mad.wide.u32 pt,j,1,T;
+mov.f32 d0,0f00000000;
+mov.f32 d1,0f00000000;
+mov.f32 d2,0f00000000;
+mov.f32 d3,0f00000000;
+LOOP:
+ld.global.b32 a0,[pa];
+ld.global.b32 a1,[off];
+ld.global.b32 a2,[pa+16];
+ld.global.b32 a3,[off+16];
+ld.global.b32 b0,[pb];
+ld.global.b32 b1,[pb+16];
+ld.global.u16 sa,[ps];
+ld.global.u16 sb,[pt];
+mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0
+ {d0,d1,d2,d3}, {a0,a1,a2,a3}, {b0,b1}, {d0,d1,d2,d3}, sa, {0,0}, sb, {0,0};
+add.u64 pa,pa,32;
+add.u64 off,off,32;
+add.u64 pb,pb,32;
+add.u64 ps,ps,2;
+add.u64 pt,pt,2;
+sub.u32 count,count,1;
+setp.ne.u32 p,count,0;
+@p bra LOOP;
+and.b32 u,flags,1;
+setp.ne.u32 hasbias,u,0;
+and.b32 u,flags,2;
+setp.ne.u32 gelu,u,0;
+and.b32 u,flags,4;
+setp.ne.u32 silu,u,0;
+and.b32 u,flags,8;
+setp.ne.u32 gated,u,0;
+and.b32 u,flags,24;
+setp.ne.u32 addres,u,0;
+and.b32 u,flags,32;
+setp.ne.u32 fp32,u,0;
+mov.u32 count,0;
+STORE:
+shr.u32 i,count,1;
+mad.lo.u32 i,i,8,m;
+and.b32 j,count,1;
+add.u32 j,j,n;
+setp.ge.u32 p,i,M;
+@p ret;
+setp.ge.u32 p,j,N;
+@p bra NEXT;
+mad.lo.u32 u,i,N,j;
+@hasbias mad.wide.u32 ptr,j,4,bias;
+@hasbias ld.global.f32 f,[ptr];
+@hasbias add.f32 d0,d0,f;
+@gelu mul.f32 f,d0,d0;
+@gelu mul.f32 f,f,d0;
+@gelu fma.rn.f32 f,f,0f3d372713,d0;
+@gelu mul.f32 f,f,0f3f4c422a;
+@gelu mul.f32 f,f,0fc038aa3b;
+@gelu ex2.approx.f32 f,f;
+@gelu add.f32 f,f,0f3f800000;
+@gelu div.approx.f32 d0,d0,f;
+@silu mul.f32 f,d0,0fbfb8aa3b;
+@silu ex2.approx.f32 f,f;
+@silu add.f32 f,f,0f3f800000;
+@silu div.approx.f32 d0,d0,f;
+@gated mad.wide.u32 ptr,j,4,gate;
+@gated ld.global.f32 g,[ptr];
+@gated mul.f32 d0,d0,g;
+@addres mad.wide.u32 ptr,u,2,res;
+@addres ld.global.b16 h,[ptr];
+@addres cvt.f32.f16 f,h;
+@addres add.f32 d0,d0,f;
+@fp32 mad.wide.u32 ptr,u,4,C;
+@fp32 st.global.f32 [ptr],d0;
+@!fp32 cvt.rn.f16.f32 h,d0;
+@!fp32 mad.wide.u32 ptr,u,2,C;
+@!fp32 st.global.b16 [ptr],h;
+NEXT:
+mov.f32 d0,d1;
+mov.f32 d1,d2;
+mov.f32 d2,d3;
+add.u32 count,count,1;
+setp.lt.u32 p,count,4;
+@p bra STORE;
+ret;
+}

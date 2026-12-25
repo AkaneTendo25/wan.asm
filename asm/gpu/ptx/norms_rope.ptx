@@ -1,0 +1,305 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// Slots: *X *Y D eps *gamma *beta *scale *shift
+.visible .entry layernorm_adaln_fwd(.param .align 8 .b8 args[64])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // D
+ld.param.u32 r3, [args+24]; // eps
+ld.param.u64 g4, [args+32]; // *gamma
+ld.param.u64 g5, [args+40]; // *beta
+ld.param.u64 g6, [args+48]; // *scale
+ld.param.u64 g7, [args+56]; // *shift
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mul.lo.u32 a,x,r2; mad.wide.u32 g8,a,2,g0; mad.wide.u32 g9,a,2,g1; cvt.rn.f32.u32 f9,r2;
+mov.f32 f0,0f00000000; mov.u32 i,lane; L0: mad.wide.u32 ptr,i,2,g8; ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+add.f32 f0,f0,f1;
+add.u32 i,i,32; setp.lt.u32 p0,i,r2; @p0 bra L0;
+shfl.sync.bfly.b32 f2,f0,16,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,8,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,4,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,2,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,1,31,0xffffffff; add.f32 f0,f0,f2;
+div.rn.f32 f5,f0,f9;
+mov.f32 f0,0f00000000; mov.u32 i,lane; L1: mad.wide.u32 ptr,i,2,g8; ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+sub.f32 f1,f1,f5;
+fma.rn.f32 f0,f1,f1,f0;
+add.u32 i,i,32; setp.lt.u32 p0,i,r2; @p0 bra L1;
+shfl.sync.bfly.b32 f2,f0,16,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,8,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,4,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,2,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,1,31,0xffffffff; add.f32 f0,f0,f2;
+div.rn.f32 f6,f0,f9;
+add.f32 f6,f6,r3; rsqrt.approx.f32 f6,f6;
+mov.f32 f0,0f00000000; mov.u32 i,lane; L2: mad.wide.u32 ptr,i,2,g8; ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+sub.f32 f1,f1,f5;
+mul.f32 f1,f1,f6; setp.ne.u64 p1,g4,0; @p1 mad.wide.u32 ptr,i,4,g4; @p1 ld.global.f32 f2,[ptr]; @p1 mul.f32 f1,f1,f2;
+setp.ne.u64 p1,g5,0; @p1 mad.wide.u32 ptr,i,4,g5; @p1 ld.global.f32 f2,[ptr]; @p1 add.f32 f1,f1,f2; setp.ne.u64 p1,g6,0; @p1 mad.wide.u32 ptr,i,4,g6; @p1 ld.global.f32 f2,[ptr]; @p1 mad.wide.u32 ptr,i,4,g7; @p1 ld.global.f32 f3,[ptr]; @p1 add.f32 f2,f2,0f3f800000; @p1 fma.rn.f32 f1,f1,f2,f3;
+mad.wide.u32 ptr,i,2,g9; cvt.rn.f16.f32 h0,f1; st.global.b16 [ptr],h0;
+add.u32 i,i,32; setp.lt.u32 p0,i,r2; @p0 bra L2;
+ret;
+}
+
+// Slots: *X *Y D eps *gamma
+.visible .entry wan_rmsnorm_fwd(.param .align 8 .b8 args[40])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // D
+ld.param.u32 r3, [args+24]; // eps
+ld.param.u64 g4, [args+32]; // *gamma
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mul.lo.u32 a,x,r2; mad.wide.u32 g8,a,2,g0; mad.wide.u32 g9,a,2,g1; cvt.rn.f32.u32 f9,r2;
+mov.f32 f0,0f00000000; mov.u32 i,lane; L1: mad.wide.u32 ptr,i,2,g8; ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+fma.rn.f32 f0,f1,f1,f0;
+add.u32 i,i,32; setp.lt.u32 p0,i,r2; @p0 bra L1;
+shfl.sync.bfly.b32 f2,f0,16,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,8,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,4,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,2,31,0xffffffff; add.f32 f0,f0,f2;
+shfl.sync.bfly.b32 f2,f0,1,31,0xffffffff; add.f32 f0,f0,f2;
+div.rn.f32 f6,f0,f9;
+add.f32 f6,f6,r3; rsqrt.approx.f32 f6,f6;
+mov.f32 f0,0f00000000; mov.u32 i,lane; L2: mad.wide.u32 ptr,i,2,g8; ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+mul.f32 f1,f1,f6; setp.ne.u64 p1,g4,0; @p1 mad.wide.u32 ptr,i,4,g4; @p1 ld.global.f32 f2,[ptr]; @p1 mul.f32 f1,f1,f2;
+mad.wide.u32 ptr,i,2,g9; cvt.rn.f16.f32 h0,f1; st.global.b16 [ptr],h0;
+add.u32 i,i,32; setp.lt.u32 p0,i,r2; @p0 bra L2;
+ret;
+}
+
+// Slots: *X *Y *cos64 *sin64 pairs H halfD
+.visible .entry rope_3d_fwd(.param .align 8 .b8 args[56])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u64 g2, [args+16]; // *cos64
+ld.param.u64 g3, [args+24]; // *sin64
+ld.param.u32 r4, [args+32]; // pairs
+ld.param.u32 r5, [args+40]; // H
+ld.param.u32 r6, [args+48]; // halfD
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r4; @p0 ret;
+.reg .f64 q<8>;
+div.u32 j,i,r6; div.u32 j,j,r5; rem.u32 u,i,r6; mad.lo.u32 j,j,r6,u;
+mad.wide.u32 ptr,i,4,g0; ld.global.v2.b16 {h0,h1},[ptr];
+mad.wide.u32 ptr,j,8,g2; ld.global.f64 q0,[ptr];
+mad.wide.u32 ptr,j,8,g3; ld.global.f64 q1,[ptr];
+cvt.f64.f16 q2,h0; cvt.f64.f16 q3,h1;
+mul.f64 q4,q2,q0; mul.f64 q5,q3,q1; sub.f64 q4,q4,q5;
+mul.f64 q6,q3,q0; fma.rn.f64 q6,q2,q1,q6;
+// Wan casts the complex product to float before half storage.
+cvt.rn.f32.f64 f0,q4; cvt.rn.f32.f64 f1,q6;
+cvt.rn.f16.f32 h0,f0; cvt.rn.f16.f32 h1,f1;
+mad.wide.u32 ptr,i,4,g1; st.global.v2.b16 [ptr],{h0,h1};
+ret;
+}
+
+// Slots: *time64 *Y halfD pairs
+.visible .entry sinusoidal_1d(.param .align 8 .b8 args[32])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *time64
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // halfD
+ld.param.u32 r3, [args+24]; // pairs
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r3; @p0 ret;
+.reg .f64 q<16>;
+div.u32 j,i,r2; rem.u32 u,i,r2; mad.wide.u32 ptr,j,8,g0; ld.global.f64 q0,[ptr];
+cvt.rn.f64.u32 q1,u; cvt.rn.f64.u32 q2,r2; div.rn.f64 q1,q1,q2;
+mul.f64 q1,q1,0dc02a934f0979a371; cvt.rni.s32.f64 a,q1; cvt.rn.f64.s32 q2,a; sub.f64 q1,q1,q2; mul.f64 q1,q1,0d3fe62e42fefa39ef;
+add.s32 a,a,1023; shl.b32 a,a,20; mov.b64 q2,{0,a}; mov.f64 q3,0d0000000000000000;
+fma.rn.f64 q3,q3,q1,0d3de6124613a86d09;
+fma.rn.f64 q3,q3,q1,0d3e21eed8eff8d898;
+fma.rn.f64 q3,q3,q1,0d3e5ae64567f544e4;
+fma.rn.f64 q3,q3,q1,0d3e927e4fb7789f5c;
+fma.rn.f64 q3,q3,q1,0d3ec71de3a556c734;
+fma.rn.f64 q3,q3,q1,0d3efa01a01a01a01a;
+fma.rn.f64 q3,q3,q1,0d3f2a01a01a01a01a;
+fma.rn.f64 q3,q3,q1,0d3f56c16c16c16c17;
+fma.rn.f64 q3,q3,q1,0d3f81111111111111;
+fma.rn.f64 q3,q3,q1,0d3fa5555555555555;
+fma.rn.f64 q3,q3,q1,0d3fc5555555555555;
+fma.rn.f64 q3,q3,q1,0d3fe0000000000000;
+fma.rn.f64 q3,q3,q1,0d3ff0000000000000;
+fma.rn.f64 q3,q3,q1,0d3ff0000000000000;
+mul.f64 q3,q3,q2; mul.f64 q3,q3,q0; mul.f64 q4,q3,0d3fc45f306dc9c883; cvt.rni.f64.f64 q4,q4; fma.rn.f64 q3,q4,0dc01921fb54442d18,q3; mul.f64 q2,q3,q3;
+mov.f64 q5,0d0000000000000000;
+fma.rn.f64 q5,q5,q2,0dbb90ce396db7f853;
+fma.rn.f64 q5,q5,q2,0d3c1e542ba4020225;
+fma.rn.f64 q5,q5,q2,0dbca6827863b97d97;
+fma.rn.f64 q5,q5,q2,0d3d2ae7f3e733b81f;
+fma.rn.f64 q5,q5,q2,0dbda93974a8c07c9d;
+fma.rn.f64 q5,q5,q2,0d3e21eed8eff8d898;
+fma.rn.f64 q5,q5,q2,0dbe927e4fb7789f5c;
+fma.rn.f64 q5,q5,q2,0d3efa01a01a01a01a;
+fma.rn.f64 q5,q5,q2,0dbf56c16c16c16c17;
+fma.rn.f64 q5,q5,q2,0d3fa5555555555555;
+fma.rn.f64 q5,q5,q2,0dbfe0000000000000;
+fma.rn.f64 q5,q5,q2,0d3ff0000000000000;
+cvt.rn.f32.f64 f1,q5;
+mov.f64 q5,0d0000000000000000;
+fma.rn.f64 q5,q5,q2,0dbb4761b41316381a;
+fma.rn.f64 q5,q5,q2,0d3bd71b8ef6dcf572;
+fma.rn.f64 q5,q5,q2,0dbc62f49b46814157;
+fma.rn.f64 q5,q5,q2,0d3ce952c77030ad4a;
+fma.rn.f64 q5,q5,q2,0dbd6ae7f3e733b81f;
+fma.rn.f64 q5,q5,q2,0d3de6124613a86d09;
+fma.rn.f64 q5,q5,q2,0dbe5ae64567f544e4;
+fma.rn.f64 q5,q5,q2,0d3ec71de3a556c734;
+fma.rn.f64 q5,q5,q2,0dbf2a01a01a01a01a;
+fma.rn.f64 q5,q5,q2,0d3f81111111111111;
+fma.rn.f64 q5,q5,q2,0dbfc5555555555555;
+fma.rn.f64 q5,q5,q2,0d3ff0000000000000;
+mul.f64 q5,q5,q3;
+cvt.rn.f32.f64 f2,q5;
+ mad.lo.u32 i,j,r2,i; mad.wide.u32 ptr,i,4,g1; st.global.f32 [ptr],f1; mad.wide.u32 ptr,r2,4,ptr; st.global.f32 [ptr],f2;
+ret;
+}
+
+// Slots: *X *Y count F H W
+.visible .entry patchify_conv3d(.param .align 8 .b8 args[48])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+ld.param.u32 r3, [args+24]; // F
+ld.param.u32 r4, [args+32]; // H
+ld.param.u32 r5, [args+40]; // W
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+shr.u32 j,i,6; and.b32 u,i,63;
+shr.u32 c,u,2; and.b32 u,u,3;
+shr.u32 a,r5,1; rem.u32 b,j,a; div.u32 j,j,a; and.b32 v,u,1; mad.lo.u32 b,b,2,v; shr.u32 u,u,1; mad.lo.u32 j,j,2,u; mul.lo.u32 a,r3,r4; mad.lo.u32 j,c,a,j; mad.lo.u32 j,j,r5,b;
+mad.wide.u32 ptr,j,2,g0; ld.global.b16 h0,[ptr]; mad.wide.u32 ptr,i,2,g1; st.global.b16 [ptr],h0;
+ret;
+}
+
+// Slots: *X *Y count F H W
+.visible .entry unpatchify_head(.param .align 8 .b8 args[48])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+ld.param.u32 r3, [args+24]; // F
+ld.param.u32 r4, [args+32]; // H
+ld.param.u32 r5, [args+40]; // W
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+shr.u32 j,i,6; and.b32 u,i,63;
+and.b32 c,u,15; shr.u32 u,u,4;
+shr.u32 a,r5,1; rem.u32 b,j,a; div.u32 j,j,a; and.b32 v,u,1; mad.lo.u32 b,b,2,v; shr.u32 u,u,1; mad.lo.u32 j,j,2,u; mul.lo.u32 a,r3,r4; mad.lo.u32 j,c,a,j; mad.lo.u32 j,j,r5,b;
+mad.wide.u32 ptr,i,2,g0; ld.global.b16 h0,[ptr]; mad.wide.u32 ptr,j,2,g1; st.global.b16 [ptr],h0;
+ret;
+}
+
+// Slots: *X *Y count
+.visible .entry f16_to_f32(.param .align 8 .b8 args[24])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+mad.wide.u32 ptr,i,2,g0;
+ld.global.b16 h0,[ptr]; cvt.f32.f16 f0,h0;
+mad.wide.u32 ptr,i,4,g1; st.global.f32 [ptr],f0;
+ret;
+}
+
+// Slots: *X *Y count
+.visible .entry f32_to_f16(.param .align 8 .b8 args[24])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+mad.wide.u32 ptr,i,4,g0;
+ld.global.f32 f0,[ptr];
+mad.wide.u32 ptr,i,2,g1; cvt.rn.f16.f32 h0,f0; st.global.b16 [ptr],h0;
+ret;
+}
+
+// Slots: *X *Y count *residual *gate D
+.visible .entry add_gated_residual(.param .align 8 .b8 args[48])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+ld.param.u64 g3, [args+24]; // *residual
+ld.param.u64 g4, [args+32]; // *gate
+ld.param.u32 r5, [args+40]; // D
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+mad.wide.u32 ptr,i,2,g0;
+ld.global.b16 h0,[ptr]; cvt.f32.f16 f0,h0;
+mad.wide.u32 ptr,i,2,g3;
+ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+rem.u32 u,i,r5; mad.wide.u32 ptr,u,4,g4; ld.global.f32 f2,[ptr]; mul.f32 f0,f0,f2;
+add.f32 f0,f0,f1;
+mad.wide.u32 ptr,i,2,g1; cvt.rn.f16.f32 h0,f0; st.global.b16 [ptr],h0;
+ret;
+}
+
+// Slots: *X *Y count *residual
+.visible .entry add_residual(.param .align 8 .b8 args[32])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+ld.param.u64 g3, [args+24]; // *residual
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+mad.wide.u32 ptr,i,2,g0;
+ld.global.b16 h0,[ptr]; cvt.f32.f16 f0,h0;
+mad.wide.u32 ptr,i,2,g3;
+ld.global.b16 h0,[ptr]; cvt.f32.f16 f1,h0;
+add.f32 f0,f0,f1;
+mad.wide.u32 ptr,i,2,g1; cvt.rn.f16.f32 h0,f0; st.global.b16 [ptr],h0;
+ret;
+}
+
+// Slots: *X *Y count *residual
+.visible .entry modulate_add(.param .align 8 .b8 args[32])
+{
+.reg .b32 r<256>, t, lane, warp, x, y, z, i, j, k, m, n, d, u, v, w, a, b, c;
+.reg .b64 g<64>, ptr, addr; .reg .pred p<32>; .reg .b16 h<32>; .reg .b32 f<256>;
+ld.param.u64 g0, [args+0]; // *X
+ld.param.u64 g1, [args+8]; // *Y
+ld.param.u32 r2, [args+16]; // count
+ld.param.u64 g3, [args+24]; // *residual
+mov.u32 t,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,t,5; mov.u32 x,%ctaid.x; mov.u32 y,%ctaid.y; mov.u32 z,%ctaid.z;
+mad.lo.u32 i,x,256,t; setp.ge.u32 p0,i,r2; @p0 ret;
+mad.wide.u32 ptr,i,4,g0;
+ld.global.f32 f0,[ptr];
+mad.wide.u32 ptr,i,4,g3;
+ld.global.f32 f1,[ptr];
+add.f32 f0,f0,f1;
+mad.wide.u32 ptr,i,4,g1; st.global.f32 [ptr],f0;
+ret;
+}
+

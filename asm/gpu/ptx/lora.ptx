@@ -1,0 +1,83 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// Slots: raw B, raw A, workspace, M, N, rank, padded rank,
+// B format, A format (0 half, 1 bf16, 2 float), multiplier.
+// Workspace: half B[M,K], half A[K,N], float gate[N] for fused GEMM.
+.visible .entry lora_pack(.param .align 8 .b8 args[80])
+{
+    .reg .b64 src, dst;
+    .reg .u32 i, m, n, k, rank, j, col, count, fmt, x, y, z, w;
+    .reg .pred p;
+    .reg .b16 h;
+    .reg .f32 f;
+    ld.param.u64 dst, [args+16];
+    ld.param.u32 m, [args+24];
+    ld.param.u32 n, [args+32];
+    ld.param.u32 rank, [args+40];
+    ld.param.u32 k, [args+48];
+    mov.u32 i, %ctaid.x;
+    mov.u32 j, %tid.x;
+    mad.lo.u32 i, i, 256, j;
+    setp.lt.u32 p, i, n;
+    @p ld.param.f32 f, [args+72];
+    @p add.u32 x, m, n;
+    @p mul.lo.u32 x, x, k;
+    @p mad.wide.u32 src, x, 2, dst;
+    @p mad.wide.u32 src, i, 4, src;
+    @p st.global.f32 [src], f;
+    mad.wide.u32 dst, i, 2, dst;
+    mul.lo.u32 count, m, k;
+    setp.ge.u32 p, i, count;
+    @p bra DOWN;
+    ld.param.u64 src, [args];
+    ld.param.u32 fmt, [args+56];
+    div.u32 j, i, k;
+    rem.u32 col, i, k;
+    setp.ge.u32 p, col, rank;
+    mad.lo.u32 j, j, rank, col;
+    bra LOAD;
+DOWN:
+    sub.u32 j, i, count;
+    mul.lo.u32 count, n, k;
+    setp.ge.u32 p, j, count;
+    @p ret;
+    ld.param.u64 src, [args+8];
+    ld.param.u32 fmt, [args+64];
+    // Complete tiles use the NT adapter epilogue. Transpose the down matrix.
+    or.b32 x,m,n; and.b32 x,x,127; and.b32 y,k,31; or.b32 x,x,y;
+    setp.ne.u32 p,x,0; @p bra PLAIN;
+    div.u32 x,j,k; rem.u32 y,j,k; setp.ge.u32 p,y,rank;
+    mad.lo.u32 j,y,n,x; bra LOAD;
+PLAIN:
+    mul.lo.u32 count, n, rank;
+    setp.ge.u32 p, j, count;
+LOAD:
+    mov.b16 h, 0;
+    @p bra STORE;
+    // Safetensors offsets need not be naturally aligned.
+    setp.eq.u32 p, fmt, 2;
+    selp.u32 x, 4, 2, p;
+    mad.wide.u32 src, j, x, src;
+    ld.global.u8 x, [src];
+    ld.global.u8 y, [src+1];
+    shl.b32 y, y, 8;
+    or.b32 x, x, y;
+    cvt.u16.u32 h, x;
+    setp.eq.u32 p, fmt, 0;
+    @p bra STORE;
+    setp.eq.u32 p, fmt, 1;
+    @p shl.b32 x, x, 16;
+    @!p ld.global.u8 z, [src+2];
+    @!p ld.global.u8 w, [src+3];
+    @!p shl.b32 z, z, 16;
+    @!p shl.b32 w, w, 24;
+    @!p or.b32 x, x, z;
+    @!p or.b32 x, x, w;
+    mov.b32 f, x;
+    cvt.rn.f16.f32 h, f;
+STORE:
+    st.global.b16 [dst], h;
+    ret;
+}

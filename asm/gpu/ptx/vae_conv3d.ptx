@@ -1,0 +1,405 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// Slots: *CTHW *THWC *mean *stddev total_pixels chunk_pixels first_pixel
+.visible .entry vae_latent(.param .align 8 .b8 args[56])
+{
+.reg .b64 x,y,m,s,a; .reg .u32 i,p,c,t,n,off;
+.reg .f32 f,b,d; .reg .b16 h; .reg .pred q;
+ld.param.u64 x,[args]; ld.param.u64 y,[args+8];
+ld.param.u64 m,[args+16]; ld.param.u64 s,[args+24];
+ld.param.u32 t,[args+32]; ld.param.u32 n,[args+40]; ld.param.u32 off,[args+48];
+mov.u32 i,%ctaid.x; mov.u32 c,%tid.x; mad.lo.u32 i,i,256,c;
+shr.u32 p,i,4; and.b32 c,i,15; setp.ge.u32 q,p,n; @q ret;
+add.u32 p,p,off; mad.lo.u32 p,c,t,p; mad.wide.u32 a,p,4,x; ld.global.f32 f,[a];
+setp.eq.u64 q,m,0; @q bra CLAMP;
+mad.wide.u32 a,c,4,m; ld.global.f32 b,[a];
+mad.wide.u32 a,c,4,s; ld.global.f32 d,[a]; fma.rn.f32 f,f,d,b; bra OUT;
+CLAMP:
+mul.f32 f,f,0f3eaaaaab; tanh.approx.f32 f,f; mul.f32 f,f,0f40400000;
+OUT:
+mad.wide.u32 a,i,2,y; cvt.rn.f16.f32 h,f; st.global.b16 [a],h; ret;
+}
+
+// Slots: *input *tile tile_pixels first_pixel H W C/8 taps nearest
+// 27 and 3 include the two cached frames before the current chunk.
+// 18 is the TAEHV [current, previous] pair at each spatial tap.
+// 2 prepares just the pair for implicit convolution.
+// 1 replicates whole frames for implicit upsampling convolutions.
+// Each thread moves an aligned sector of eight adjacent channels.
+.visible .entry vae_gather(.param .align 8 .b8 args[72])
+{
+.reg .b64 src,dst,a,b,step;
+.reg .u32 i,j,k,m,base,h,w,c,taps,up,p,x,y,z,dx,dy,dt,hw,idx,col,v<4>,r<6>;
+.reg .pred valid,pair,point,q;
+ld.param.u64 src,[args]; ld.param.u64 dst,[args+8];
+ld.param.u32 m,[args+16]; ld.param.u32 base,[args+24];
+ld.param.u32 h,[args+32]; ld.param.u32 w,[args+40];
+ld.param.u32 c,[args+48]; ld.param.u32 taps,[args+56]; ld.param.u32 up,[args+64];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+div.u32 p,i,c; setp.ge.u32 q,p,m; @q ret;
+rem.u32 col,i,c; mad.lo.u32 i,p,taps,0; mad.lo.u32 i,i,c,col;
+mad.wide.u32 b,i,16,dst; mul.wide.u32 step,c,16;
+setp.ne.u32 q,taps,2; @q bra SPATIAL;
+mad.lo.u32 i,p,c,col; mad.wide.u32 a,i,16,src;
+mul.lo.u32 hw,h,w; setp.ge.u32 valid,p,hw;
+ld.global.v4.b32 {v0,v1,v2,v3},[a];
+mul.lo.u32 hw,hw,c; mul.wide.u32 src,hw,16; sub.u64 a,a,src;
+mov.b64 {r0,r1},0; mov.b64 {r2,r3},0;
+@valid ld.global.v4.b32 {r0,r1,r2,r3},[a];
+st.global.v4.b32 [b],{v0,v1,v2,v3};
+add.u64 b,b,step; st.global.v4.b32 [b],{r0,r1,r2,r3}; ret;
+SPATIAL:
+add.u32 p,p,base; div.u32 z,p,w; rem.u32 x,p,w; rem.u32 y,z,h; div.u32 z,z,h;
+// Mode 2 centers taps on (2y+1,2x+1), padding only bottom/right.
+// Mode 3 starts at the last of two prefix frames, then advances by two.
+setp.eq.u32 q,up,2;
+@q mad.lo.u32 x,x,2,1; @q mad.lo.u32 y,y,2,1;
+@q add.u32 h,h,h; @q add.u32 w,w,w;
+setp.eq.u32 q,up,3; @q mad.lo.u32 z,z,2,1;
+setp.gt.u32 q,up,1; @q mov.u32 up,0;
+shr.u32 h,h,up; shr.u32 w,w,up; mul.lo.u32 hw,h,w;
+setp.ne.u32 q,taps,1; @q bra CONV;
+shr.u32 dx,x,1; shr.u32 dy,y,1;
+mad.lo.u32 idx,dy,w,dx; mad.lo.u32 idx,z,hw,idx;
+mad.lo.u32 idx,idx,c,col; mad.wide.u32 a,idx,16,src;
+ld.global.v4.b32 {v0,v1,v2,v3},[a];
+st.global.v4.b32 [b],{v0,v1,v2,v3}; ret;
+CONV:
+setp.eq.u32 pair,taps,18; setp.eq.u32 point,taps,3;
+// The common 3x3 path reuses its row and column offsets over all
+// temporal slices and issues independent loads before the stores.
+@point bra GENERAL; @pair bra GENERAL;
+.reg .b64 row,frame,prev,next,center,sector<9>,dstrow,west,east,north,south;
+.reg .b32 data<36>; .reg .pred inside<9>,left,right,top,bottom;
+shr.u32 dx,x,up; shr.u32 dy,y,up;
+mad.lo.u32 idx,dy,w,dx; mad.lo.u32 idx,z,hw,idx; mul.lo.u32 idx,idx,c;
+add.u32 idx,idx,col; mad.wide.u32 center,idx,16,src;
+mul.lo.u32 idx,w,c; mul.wide.u32 row,idx,16;
+mul.lo.u32 idx,hw,c; mul.wide.u32 frame,idx,16;
+mul.wide.u32 dstrow,c,48;
+// In a nearest-neighbor expansion one neighbor aliases the center.
+mov.u64 west,step; mov.u64 east,step; mov.u64 north,row; mov.u64 south,row;
+setp.eq.u32 q,up,0; @q bra BOUNDS;
+and.b32 dx,x,1; and.b32 dy,y,1;
+setp.eq.u32 q,dx,0; @q mov.u64 east,0; @!q mov.u64 west,0;
+setp.eq.u32 q,dy,0; @q mov.u64 south,0; @!q mov.u64 north,0;
+shl.b32 w,w,1; shl.b32 h,h,1;
+BOUNDS:
+setp.ne.u32 left,x,0; add.u32 x,x,1; setp.lt.u32 right,x,w;
+setp.ne.u32 top,y,0; add.u32 y,y,1; setp.lt.u32 bottom,y,h;
+and.pred inside0,left,top; and.pred inside2,right,top;
+and.pred inside6,left,bottom; and.pred inside8,right,bottom;
+FAST:
+sub.u64 prev,center,north; add.u64 next,center,south;
+sub.u64 sector0,prev,west; add.u64 sector2,prev,east;
+sub.u64 sector3,center,west; add.u64 sector5,center,east;
+sub.u64 sector6,next,west; add.u64 sector8,next,east;
+mov.b64 {data0,data1},0; mov.b64 {data2,data3},0;
+@inside0 ld.global.v4.b32 {data0,data1,data2,data3},[sector0];
+mov.b64 {data4,data5},0; mov.b64 {data6,data7},0;
+@top ld.global.v4.b32 {data4,data5,data6,data7},[prev];
+mov.b64 {data8,data9},0; mov.b64 {data10,data11},0;
+@inside2 ld.global.v4.b32 {data8,data9,data10,data11},[sector2];
+mov.b64 {data12,data13},0; mov.b64 {data14,data15},0;
+@left ld.global.v4.b32 {data12,data13,data14,data15},[sector3];
+ld.global.v4.b32 {data16,data17,data18,data19},[center];
+mov.b64 {data20,data21},0; mov.b64 {data22,data23},0;
+@right ld.global.v4.b32 {data20,data21,data22,data23},[sector5];
+mov.b64 {data24,data25},0; mov.b64 {data26,data27},0;
+@inside6 ld.global.v4.b32 {data24,data25,data26,data27},[sector6];
+mov.b64 {data28,data29},0; mov.b64 {data30,data31},0;
+@bottom ld.global.v4.b32 {data28,data29,data30,data31},[next];
+mov.b64 {data32,data33},0; mov.b64 {data34,data35},0;
+@inside8 ld.global.v4.b32 {data32,data33,data34,data35},[sector8];
+add.u64 prev,b,step; add.u64 next,prev,step;
+st.global.v4.b32 [b],{data0,data1,data2,data3};
+st.global.v4.b32 [prev],{data4,data5,data6,data7};
+st.global.v4.b32 [next],{data8,data9,data10,data11}; add.u64 b,b,dstrow;
+add.u64 prev,b,step; add.u64 next,prev,step;
+st.global.v4.b32 [b],{data12,data13,data14,data15};
+st.global.v4.b32 [prev],{data16,data17,data18,data19};
+st.global.v4.b32 [next],{data20,data21,data22,data23}; add.u64 b,b,dstrow;
+add.u64 prev,b,step; add.u64 next,prev,step;
+st.global.v4.b32 [b],{data24,data25,data26,data27};
+st.global.v4.b32 [prev],{data28,data29,data30,data31};
+st.global.v4.b32 [next],{data32,data33,data34,data35}; add.u64 b,b,dstrow;
+add.u64 center,center,frame; sub.u32 taps,taps,9;
+setp.ne.u32 q,taps,0; @q bra FAST;
+ret;
+GENERAL:
+mov.u32 k,0;
+LOOP:
+selp.u32 r0,1,0,pair; shr.u32 j,k,r0;
+rem.u32 dx,j,3; div.u32 j,j,3; rem.u32 dy,j,3; div.u32 dt,j,3;
+add.u32 dx,dx,x; sub.u32 dx,dx,1; add.u32 dy,dy,y; sub.u32 dy,dy,1;
+shr.u32 dx,dx,up; shr.u32 dy,dy,up;
+@point mov.u32 dx,x; @point mov.u32 dy,y; @point mov.u32 dt,k;
+add.u32 dt,dt,z;
+@pair and.b32 r1,k,1; @pair sub.u32 dt,z,r1;
+setp.lt.u32 valid,dx,w; setp.lt.and.u32 valid,dy,h,valid;
+setp.ge.and.s32 valid,dt,0,valid;
+mad.lo.u32 idx,dy,w,dx; mad.lo.u32 idx,dt,hw,idx; mad.lo.u32 idx,idx,c,col;
+mad.wide.u32 a,idx,16,src;
+mov.b64 {v0,v1},0; mov.b64 {v2,v3},0;
+@valid ld.global.v4.b32 {v0,v1,v2,v3},[a];
+st.global.v4.b32 [b],{v0,v1,v2,v3};
+add.u64 b,b,step; add.u32 k,k,1; setp.lt.u32 q,k,taps; @q bra LOOP;
+ret;
+}
+
+// Slots: *src *dst pixels C mode HW
+// 0 ReLU, 1 split doubled channels into consecutive frames, 2 split QKV.
+.visible .entry vae_post(.param .align 8 .b8 args[48])
+{
+.reg .b64 a,b; .reg .u32 i,j,n,c,mode,hw,p,d,r,t; .reg .b32 v<4>,zero; .reg .pred q;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u32 n,[args+16];
+ld.param.u32 c,[args+24]; ld.param.u32 mode,[args+32]; ld.param.u32 hw,[args+40];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+add.u32 r,mode,1; mul.lo.u32 n,n,r; shr.u32 c,c,3;
+div.u32 p,i,c; setp.ge.u32 q,p,n; @q ret;
+mad.wide.u32 a,i,16,a; ld.global.v4.u32 {v0,v1,v2,v3},[a];
+setp.ne.u32 q,mode,0; @q bra SPLIT;
+mov.b32 zero,0; max.f16x2 v0,v0,zero; max.f16x2 v1,v1,zero; max.f16x2 v2,v2,zero; max.f16x2 v3,v3,zero;
+bra DONE;
+SPLIT:
+rem.u32 j,i,c; rem.u32 d,p,r; div.u32 p,p,r;
+div.u32 t,p,hw; rem.u32 p,p,hw; mad.lo.u32 t,t,r,d;
+mad.lo.u32 p,t,hw,p; mad.lo.u32 i,p,c,j;
+DONE:
+mad.wide.u32 b,i,16,b; st.global.v4.u32 [b],{v0,v1,v2,v3}; ret;
+}
+
+// Slots: *src *dst *gamma pixels C silu
+.visible .entry vae_norm(.param .align 8 .b8 args[48])
+{
+.reg .b64 a,b,g,ptr; .reg .u32 i,j,n,c,s,l,delta;
+.reg .pred q,act; .reg .f32 x,y,u,f; .reg .b16 h;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u64 g,[args+16];
+ld.param.u32 n,[args+24]; ld.param.u32 c,[args+32]; ld.param.u32 s,[args+40];
+mov.u32 i,%ctaid.x; mov.u32 l,%tid.x; shr.u32 l,l,5; mad.lo.u32 i,i,8,l;
+setp.ge.u32 q,i,n; @q ret;
+mul.lo.u32 i,i,c; mad.wide.u32 a,i,2,a; mad.wide.u32 b,i,2,b;
+mov.u32 l,%laneid; mov.u32 j,l; mov.f32 f,0f00000000;
+SUM:
+setp.ge.u32 q,j,c; @q bra REDUCE;
+mad.wide.u32 ptr,j,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+fma.rn.f32 f,x,x,f; add.u32 j,j,32; bra SUM;
+REDUCE:
+mov.u32 delta,16;
+R:
+shfl.sync.bfly.b32 y,f,delta,31,0xffffffff; add.f32 f,f,y;
+shr.u32 delta,delta,1; setp.ne.u32 q,delta,0; @q bra R;
+cvt.rn.f32.u32 u,c; div.approx.f32 f,f,u; max.f32 f,f,0f17800000; rsqrt.approx.f32 f,f;
+setp.ne.u32 act,s,0;
+WRITE:
+setp.ge.u32 q,l,c; @q ret;
+mad.wide.u32 ptr,l,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,l,4,g; ld.global.f32 y,[ptr];
+mul.f32 x,x,f; mul.f32 x,x,y;
+@act mul.f32 u,x,0fbfb8aa3b; @act ex2.approx.f32 u,u;
+@act add.f32 u,u,0f3f800000; @act div.approx.f32 x,x,u;
+cvt.rn.f16.f32 h,x; mad.wide.u32 ptr,l,2,b; st.global.b16 [ptr],h;
+add.u32 l,l,32; bra WRITE;
+}
+
+// Slots: *scores pixels padded_pixels C. One warp per query.
+.visible .entry vae_softmax(.param .align 8 .b8 args[32])
+{
+.reg .b64 a,ptr; .reg .u32 i,j,n,c,s,l,d; .reg .pred q;
+.reg .f32 f,x,y,m,u; .reg .b16 h;
+ld.param.u64 a,[args]; ld.param.u32 n,[args+8];
+ld.param.u32 s,[args+16]; ld.param.u32 c,[args+24];
+mov.u32 i,%ctaid.x; mov.u32 l,%tid.x; shr.u32 l,l,5; mad.lo.u32 i,i,8,l;
+setp.ge.u32 q,i,n; @q ret;
+mul.lo.u32 i,i,s; mad.wide.u32 a,i,2,a;
+mov.u32 l,%laneid; mov.u32 j,l; mov.f32 m,0fff800000;
+cvt.rn.f32.u32 u,c; rsqrt.approx.f32 u,u; mul.f32 u,u,0f3fb8aa3b;
+MAXIMUM:
+setp.ge.u32 q,j,n; @q bra MRED;
+mad.wide.u32 ptr,j,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+max.f32 m,m,x; add.u32 j,j,32; bra MAXIMUM;
+MRED:
+mov.u32 d,16;
+MR:
+shfl.sync.bfly.b32 y,m,d,31,0xffffffff; max.f32 m,m,y;
+shr.u32 d,d,1; setp.ne.u32 q,d,0; @q bra MR;
+mov.u32 j,l; mov.f32 f,0f00000000;
+SUM:
+setp.ge.u32 q,j,n; @q bra SRED;
+mad.wide.u32 ptr,j,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+sub.f32 x,x,m; mul.f32 x,x,u; ex2.approx.f32 x,x;
+add.f32 f,f,x; add.u32 j,j,32; bra SUM;
+SRED:
+mov.u32 d,16;
+SR:
+shfl.sync.bfly.b32 y,f,d,31,0xffffffff; add.f32 f,f,y;
+shr.u32 d,d,1; setp.ne.u32 q,d,0; @q bra SR;
+rcp.approx.f32 f,f;
+WRITE:
+setp.ge.u32 q,l,s; @q ret;
+mad.wide.u32 ptr,l,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+sub.f32 x,x,m; mul.f32 x,x,u; ex2.approx.f32 x,x; mul.f32 x,x,f;
+setp.ge.u32 q,l,n; @q mov.f32 x,0f00000000;
+cvt.rn.f16.f32 h,x; st.global.b16 [ptr],h; add.u32 l,l,32; bra WRITE;
+}
+
+// Slots: *tile *weight *out pixels HW K first_pixel *bias wan
+// Three-channel head. A warp reuses one input row for all three reductions.
+.visible .entry vae_rgb(.param .align 8 .b8 args[72])
+{
+.reg .b64 a,w,o,b,ptr; .reg .u32 i,j,n,hw,k,base,wan,d,t,l;
+.reg .f32 x,y,r,g,f; .reg .b16 h; .reg .pred q;
+ld.param.u64 a,[args]; ld.param.u64 w,[args+8]; ld.param.u64 o,[args+16];
+ld.param.u32 n,[args+24]; ld.param.u32 hw,[args+32]; ld.param.u32 k,[args+40];
+ld.param.u32 base,[args+48]; ld.param.u64 b,[args+56]; ld.param.u32 wan,[args+64];
+mov.u32 i,%ctaid.x; mov.u32 l,%tid.x; shr.u32 l,l,5; mad.lo.u32 i,i,8,l;
+setp.ge.u32 q,i,n; @q ret;
+mov.u32 l,%laneid; mov.f32 r,0f00000000; mov.f32 g,r; mov.f32 f,r;
+// For Wan with C=96 the last slot contains output width instead of 1.
+// Each lane reads three channels per tap, preserving the reduction order.
+setp.le.u32 q,wan,1; @q bra PACKED;
+.reg .b16 hx<3>,hr<3>,hg<3>,hb<3>;
+.reg .u32 col,row,mask,idx,step,dy;
+.reg .b64 gap,plane;
+rem.u32 idx,i,hw; rem.u32 col,idx,wan;
+setp.eq.u32 q,col,0; selp.u32 mask,0x1b6,0x1ff,q;
+add.u32 col,col,1; setp.eq.u32 q,col,wan; @q and.b32 mask,mask,0xdb;
+setp.lt.u32 q,idx,wan; @q and.b32 mask,mask,0x1f8;
+add.u32 idx,idx,wan; setp.ge.u32 q,idx,hw; @q and.b32 mask,mask,0x3f;
+mad.lo.u32 idx,mask,512,mask; shl.b32 mask,mask,18; or.b32 mask,mask,idx;
+sub.u32 idx,i,wan; sub.u32 idx,idx,1;
+mad.wide.s32 a,idx,192,a; mad.wide.u32 a,l,2,a; mad.wide.u32 w,l,2,w;
+sub.u32 idx,wan,3; mul.wide.u32 gap,idx,192;
+mul.lo.u32 idx,wan,3; sub.u32 idx,hw,idx; mul.wide.u32 plane,idx,192;
+mov.u32 step,3;
+PLANE:
+mov.u32 row,3;
+ROW:
+mov.u32 col,3;
+TAP:
+and.b32 idx,mask,1; setp.ne.u32 q,idx,0;
+mov.b16 hx0,0; mov.b16 hx1,0; mov.b16 hx2,0;
+@q ld.global.b16 hx0,[a+0];
+ld.global.b16 hr0,[w+0];
+ld.global.b16 hg0,[w+5184];
+ld.global.b16 hb0,[w+10368];
+@q ld.global.b16 hx1,[a+64];
+ld.global.b16 hr1,[w+64];
+ld.global.b16 hg1,[w+5248];
+ld.global.b16 hb1,[w+10432];
+@q ld.global.b16 hx2,[a+128];
+ld.global.b16 hr2,[w+128];
+ld.global.b16 hg2,[w+5312];
+ld.global.b16 hb2,[w+10496];
+cvt.f32.f16 x,hx0;
+cvt.f32.f16 y,hr0; fma.rn.f32 r,x,y,r;
+cvt.f32.f16 y,hg0; fma.rn.f32 g,x,y,g;
+cvt.f32.f16 y,hb0; fma.rn.f32 f,x,y,f;
+cvt.f32.f16 x,hx1;
+cvt.f32.f16 y,hr1; fma.rn.f32 r,x,y,r;
+cvt.f32.f16 y,hg1; fma.rn.f32 g,x,y,g;
+cvt.f32.f16 y,hb1; fma.rn.f32 f,x,y,f;
+cvt.f32.f16 x,hx2;
+cvt.f32.f16 y,hr2; fma.rn.f32 r,x,y,r;
+cvt.f32.f16 y,hg2; fma.rn.f32 g,x,y,g;
+cvt.f32.f16 y,hb2; fma.rn.f32 f,x,y,f;
+shr.u32 mask,mask,1; add.u64 a,a,192; add.u64 w,w,192;
+sub.u32 col,col,1; setp.ne.u32 q,col,0; @q bra TAP;
+add.u64 a,a,gap; sub.u32 row,row,1; setp.ne.u32 q,row,0; @q bra ROW;
+add.u64 a,a,plane; sub.u32 step,step,1; setp.ne.u32 q,step,0; @q bra PLANE;
+bra REDUCE;
+PACKED:
+mul.lo.u32 j,i,k; mad.wide.u32 a,j,2,a; mov.u32 j,l;
+SUM:
+setp.ge.u32 q,j,k; @q bra REDUCE;
+mad.wide.u32 ptr,j,2,a; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,j,2,w; ld.global.b16 h,[ptr]; cvt.f32.f16 y,h; fma.rn.f32 r,x,y,r;
+mad.wide.u32 ptr,k,2,ptr; ld.global.b16 h,[ptr]; cvt.f32.f16 y,h; fma.rn.f32 g,x,y,g;
+mad.wide.u32 ptr,k,2,ptr; ld.global.b16 h,[ptr]; cvt.f32.f16 y,h; fma.rn.f32 f,x,y,f;
+add.u32 j,j,32; bra SUM;
+REDUCE:
+mov.u32 d,16;
+R:
+shfl.sync.bfly.b32 y,r,d,31,0xffffffff; add.f32 r,r,y;
+shfl.sync.bfly.b32 y,g,d,31,0xffffffff; add.f32 g,g,y;
+shfl.sync.bfly.b32 y,f,d,31,0xffffffff; add.f32 f,f,y;
+shr.u32 d,d,1; setp.ne.u32 q,d,0; @q bra R;
+setp.ne.u32 q,l,0; @q ret;
+ld.global.f32 y,[b]; add.f32 r,r,y; ld.global.f32 y,[b+4]; add.f32 g,g,y;
+ld.global.f32 y,[b+8]; add.f32 f,f,y;
+add.u32 i,i,base; div.u32 t,i,hw;
+setp.eq.u32 q,wan,0; @q bra OUT;
+fma.rn.f32 r,r,0f3f000000,0f3f000000; fma.rn.f32 g,g,0f3f000000,0f3f000000;
+fma.rn.f32 f,f,0f3f000000,0f3f000000;
+OUT:
+mad.lo.u32 i,t,hw,i; mad.lo.u32 i,t,hw,i;
+mad.wide.u32 o,i,4,o; add.sat.f32 r,r,0f00000000; add.sat.f32 g,g,0f00000000; add.sat.f32 f,f,0f00000000;
+st.global.f32 [o],r; mad.wide.u32 o,hw,4,o; st.global.f32 [o],g;
+mad.wide.u32 o,hw,4,o; st.global.f32 [o],f; ret;
+}
+
+
+// Planar float RGB to full-range YUV420p. One thread per 2x2 square.
+// Slots: input, output, squares per frame, width, pixels per frame.
+.visible .entry vae_clamp_rgb_y4m(.param .align 8 .b8 args[40])
+{
+.reg .b64 src,dst,ptr,uv;
+.reg .u32 i,t,n,w,hw,l,j,k,a,b;
+.reg .f32 r,g,f,y,u,v,s;
+.reg .pred p;
+ld.param.u64 src,[args]; ld.param.u64 dst,[args+8];
+ld.param.u32 n,[args+16]; ld.param.u32 w,[args+24]; ld.param.u32 hw,[args+32];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n; @p ret;
+mov.u32 t,%ctaid.y; mul.lo.u32 j,t,hw; mad.wide.u32 src,j,12,src;
+mad.wide.u32 dst,t,n,dst; mad.wide.u32 dst,t,n,dst;
+mad.wide.u32 dst,j,1,dst; add.u32 j,hw,i; mad.wide.u32 uv,j,1,dst;
+shl.b32 j,i,1; div.u32 k,j,w; mad.lo.u32 i,k,w,j;
+mov.f32 u,0f00000000; mov.f32 v,u; mov.f32 s,u; mov.u32 l,0;
+SQUARE:
+and.b32 a,l,1; shr.u32 b,l,1; mad.lo.u32 j,b,w,a; add.u32 j,j,i;
+mad.wide.u32 ptr,j,4,src; ld.global.f32 r,[ptr];
+mad.wide.u32 ptr,hw,4,ptr; ld.global.f32 g,[ptr];
+mad.wide.u32 ptr,hw,4,ptr; ld.global.f32 f,[ptr];
+add.f32 u,u,r; add.f32 v,v,g; add.f32 s,s,f;
+mul.f32 y,r,0.299; fma.rn.f32 y,g,0.587,y; fma.rn.f32 y,f,0.114,y;
+mul.f32 y,y,255.0; cvt.rni.sat.u8.f32 a,y;
+mad.wide.u32 ptr,j,1,dst; st.global.u8 [ptr],a;
+add.u32 l,l,1; setp.lt.u32 p,l,4; @p bra SQUARE;
+mul.f32 y,u,-0.168736; fma.rn.f32 y,v,-0.331264,y; fma.rn.f32 y,s,0.5,y;
+fma.rn.f32 y,y,63.75,128.0; cvt.rni.sat.u8.f32 a,y; st.global.u8 [uv],a;
+mul.f32 y,u,0.5; fma.rn.f32 y,v,-0.418688,y; fma.rn.f32 y,s,-0.081312,y;
+fma.rn.f32 y,y,63.75,128.0; cvt.rni.sat.u8.f32 a,y;
+mad.wide.u32 uv,n,1,uv; st.global.u8 [uv],a;
+ret;
+}
+
+// *src *dst pixels HW_or_total *mean *std frame_offset. Null mean stages
+// planar [0,1] RGB as THWC8. Otherwise emit the normalized CTHW mean.
+.visible .entry vae_encode(.param .align 8 .b8 args[56])
+{
+.reg .b64 x,y,m,s,a; .reg .u32 i,p,c,t,n,off,j;
+.reg .f32 f,b; .reg .b16 h; .reg .pred q;
+ld.param.u64 x,[args]; ld.param.u64 y,[args+8];
+ld.param.u32 n,[args+16]; ld.param.u32 t,[args+24];
+ld.param.u64 m,[args+32];
+mov.u32 i,%ctaid.x; mov.u32 c,%tid.x; mad.lo.u32 i,i,256,c;
+setp.ne.u64 q,m,0; @q bra MU;
+shr.u32 p,i,3; setp.ge.u32 q,p,n; @q ret;
+and.b32 c,i,7; setp.lt.u32 q,c,3; mov.b16 h,0;
+div.u32 j,p,t; mad.lo.u32 j,j,2,c; mad.lo.u32 j,j,t,p;
+mad.wide.u32 a,j,4,x; @q ld.global.f32 f,[a];
+@q fma.rn.f32 f,f,0f40000000,0fbf800000; @q cvt.rn.f16.f32 h,f;
+mad.wide.u32 a,i,2,y; st.global.b16 [a],h; ret;
+MU:
+ld.param.u64 s,[args+40]; ld.param.u32 off,[args+48];
+shr.u32 p,i,4; setp.ge.u32 q,p,n; @q ret;
+and.b32 c,i,15; mad.lo.u32 j,p,32,c; mad.wide.u32 a,j,2,x;
+ld.global.b16 h,[a]; cvt.f32.f16 f,h;
+mad.wide.u32 a,c,4,m; ld.global.f32 b,[a]; sub.f32 f,f,b;
+mad.wide.u32 a,c,4,s; ld.global.f32 b,[a]; div.rn.f32 f,f,b;
+add.u32 p,p,off; mad.lo.u32 j,c,t,p; mad.wide.u32 a,j,4,y;
+st.global.f32 [a],f; ret;
+}

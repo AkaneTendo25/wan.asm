@@ -1,0 +1,470 @@
+<h1 align="center">wan.asm</h1>
+
+<p align="center">
+Wan2.1-T2V-1.3B video generation and LoRA training in x86-64 NASM assembly and PTX (Linux, Windows, and OS-free UEFI).
+</p>
+
+https://github.com/user-attachments/assets/e754f0eb-3a7a-47da-acec-edcd227e89a6
+
+**Native Windows RTX 3090 (`wan_gpu.exe --ui`, 252 KiB, uncut 1x speed):** an 832x480, 81-frame clip (5.06 s) generated in 44.8 s using mixed Q5/Q6 UMT5, 4-step FP16 Perflow DiT with live TAEHV previews, and the 3D Wan2.1 VAE. The NASM 3D menu and ProTracker-compatible MOD player (with an original module) start at `0:00`, generation at `0:03`, and 16 fps playback at `0:48`.
+
+https://github.com/user-attachments/assets/4a4a6474-ee48-49d2-a161-f154f971d59b
+
+**OS-free UEFI CPU (`BOOTX64.EFI`, 152 KiB):** the same NASM 3D demoscene UI and live HDA tracker audio running without an OS, captured directly from QEMU WHPX (10 vCPU on i5-12600KF, QMP framebuffer + Intel HDA `-audiodev wav`): 1x speed 3D menu, ~70x INT8 diffusion + 3D WanVAE timelapse (audio muted), and 1x speed 33-frame 832x480 playback via direct writes to the GOP-provided framebuffer. This capture uses INT8 DiT weights (1.49 GB) and the default precomputed prompt embedding (`T5 0` in telemetry; pressing `P` encodes custom prompts on-device with UMT5-XXL when `UMT5.WBIN` is present).
+
+- **Assembly runtime.** 32,092 lines of x86-64 NASM (59 files) and 7,236 lines of PTX (13 files). CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) are standalone binaries; the Linux GPU build links against `libcuda.so.1`, and the Windows build loads `nvcuda.dll` at runtime. Both JIT-compile the embedded PTX via `cuModuleLoadData`.
+- **Runs without an OS.** The unified `BOOTX64.EFI` (152 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The 88 KiB `BOOTX64_UEFI_BS.EFI` keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
+- **Custom CPU and GPU kernels.** All compute kernels are implemented directly in NASM, PTX, and `sm_61` SASS rather than calling cuBLAS, cuDNN, CUTLASS, or BLAS libraries: AVX2/FMA/AVX-VNNI GEMM, FlashAttention, Winograd 3D VAE, SentencePiece, and 24-layer UMT5-XXL on CPU (`wan.asm.bin`, 53 KiB static ELF64 on Linux syscalls and a `futex` thread pool); 13 PTX modules on GPU covering FP16, W8A8, SageAttention, Blackwell MXFP4 (`sm_120a`), and FlashAttention backward (plus host-side MagCache step skipping).
+- **Linux and Windows GPU binaries.** `wan_gpu.asm.bin` (230 KiB on Linux/WSL2, links `libcuda.so.1`) and `wan_gpu.exe` (252 KiB Windows PE32+, statically imports `kernel32.dll`, loads `nvcuda.dll` dynamically). Reads Wan and Diffusers `.safetensors` directly via 64 MiB streaming buffers.
+- **LoRA training.** 3D VAE encoder dataset packing (`--pack-wds`), activation checkpointing, 40 KiB SMEM FlashAttention backward (0 register spills reported by `ptxas` on SM86), AdamW, and ComfyUI-compatible `.safetensors` output. 0.79 s/step (images) and 3.62 s/step (17-frame video) at 832x480, batch size 1 on an RTX 3090.
+- **Unified assembly 3D UI and tracker audio.** The same x86-64 NASM 3D tunnel, Z-buffered rotating torus, copperbars, sine-scroller, and 5-channel ProTracker-compatible `.MOD` player/mixer (`asm/ui_draw.inc`, `asm/uefi/uefi_demo.asm`, `asm/uefi/uefi_tracker.asm`) drive both OS-free `BOOTX64.EFI` (UEFI GOP + Intel HDA DMA) and native Windows `wan_gpu.exe --ui` (`user32`/`gdi32`/`winmm` loaded dynamically, live per-step TAEHV previews, and 16 fps playback).
+- **OS-free DiT on NVIDIA Pascal GP104.** On a physical GTX 1070 (8 GiB), the GP104 driver runs four INT8 DiT steps (`dmd=1`, `shift=5`) in 332.1 s at VBIOS boot clocks using direct `sm_61` SASS, matching the CPU AVX-VNNI reference bit-for-bit (`cos_sim = 1.000000`, `max_abs_err = 0.0`).
+
+## Where it runs
+
+| Binary | Size | Platform & requirements | Status |
+|---|---:|---|---|
+| `wan.asm.bin` | 53 KiB | Linux x86-64 (AVX2, FMA, F16C; AVX-VNNI optional) | working |
+| `BOOTX64.EFI` | 155,648 bytes (152 KiB) | Unified UEFI, GP104 or CPU AVX2 | physical GTX 1070 and QEMU |
+| `BOOTX64_UEFI_BS.EFI` | 90,112 bytes (88 KiB) | UEFI Boot Services throughout (disk I/O, x2APIC MP Services) | physical Ryzen 5 1600 |
+| `wan_gpu.asm.bin` | 230 KiB | Linux / WSL2, NVIDIA `sm_86`+ (`sm_120a` for MXFP4) | working (RTX 3090) |
+| `wan_gpu.exe` | 252 KiB | Windows x64, NVIDIA `sm_86`+ (CLI + native `--ui`) | working (RTX 3090) |
+| `BOOTX64_GP104.EFI` | 28,160 bytes (27.5 KiB) | Standalone UEFI diagnostics | physical GTX 1070 and OVMF |
+| `sm61_kernels.cubin` | 47,328 bytes (46.2 KiB) | Pascal SASS for CUDA Driver validation | physical GTX 1070 |
+
+## Quick start
+
+Build on Linux or WSL2 with `nasm`, GNU `make`, and `ld`. Python 3 compresses the embedded PTX and packages the Pascal cubin at build time, and `libcuda.so.1` is required to link the Linux GPU targets (`wan_gpu.exe` is also built on Linux/WSL2; NASM emits the PE32+ image directly).
+
+```sh
+make clean && make
+```
+
+Run a quick synthetic-weight check on the CPU pipeline:
+
+```sh
+python3 tools/export_wbin.py --out build/tiny
+build/wan.asm.bin \
+  --weights build/tiny/WanTiny.wbin \
+  --prompt build/tiny/prompt.bin \
+  --noise build/tiny/noise.bin \
+  --taehv build/tiny/TAEHVTiny.wbin \
+  --threads 4 \
+  --dump-latent build/tiny/final.bin \
+  --out build/tiny/tiny.y4m
+```
+
+For real Wan2.1-1.3B weights, latent dimensions `F x H x W` produce `4F - 3` frames at `8W x 8H` pixels (`H` and `W` must be even; `5 x 60 x 104` gives 17 frames at 832x480). For inference, `--frames`, `--height`, and `--width` specify latent dimensions (`F`, `H`, `W`); for `--pack-wds` dataset packing, `--frames` specifies the number of input RGB frames (e.g., 17 RGB frames = 5 latent frames). Export weights once (see [Exporting weights](#exporting-weights)), or pass `.safetensors` directly on GPU:
+
+```sh
+# CPU: 4-step Perflow INT8 distillate
+build/wan.asm.bin --weights build/wan.wbin --t5 build/umt5.wbin \
+  --prompt-text "A red kite flying over the ocean" --dump-prompt build/prompt.bin \
+  --vae build/wan_2.1_vae.wbin --seed 1337 --threads 16 \
+  --frames 5 --height 60 --width 104 --steps 4 --shift 5 --out out.y4m
+
+# GPU (Linux / WSL2): 20-step base model directly from .safetensors (no CFG)
+build/wan_gpu.asm.bin --weights model.safetensors --prompt build/prompt.bin \
+  --vae build/wan_2.1_vae.wbin --frames 5 --height 60 --width 104 \
+  --steps 20 --shift 3 --seed 1337 --out out.y4m
+```
+
+```powershell
+# GPU (Windows x64 CLI): same arguments, native PE32+ binary
+build\wan_gpu.exe --weights model.safetensors --prompt build\prompt.bin `
+  --vae build\wan_2.1_vae.wbin --frames 5 --height 60 --width 104 `
+  --steps 20 --shift 3 --seed 1337 --out out.y4m
+
+# GPU (Windows x64 interactive 3D UI + ProTracker audio + 16 fps player)
+build\wan_gpu.exe --ui --music examples\hypernova.mod `
+  --weights build\wan_perflow_fp16.wbin --t5 build\umt5.wbin `
+  --vae build\wan_2.1_vae.wbin --taehv build\taew2_1.wbin `
+  --frames 21 --height 60 --width 104 --steps 4 --shift 5 --seed 1337 `
+  --prompt-text "A red fox running playfully across a snowy pine forest in crisp golden winter sunlight"
+```
+
+## Exporting weights
+
+Pre-exported `.wbin` weights (`Wan2.1-1.3B` base FP16, Perflow FP16/INT8, `UMT5-XXL` Q4, `Wan2.1 VAE`, `TAEHV`), the cobalt stained-glass video LoRA, and the paired training dataset are hosted on Hugging Face at [huggingface.co/AkaneTendo25/wan.asm](https://huggingface.co/AkaneTendo25/wan.asm).
+
+Python is used for build-time packaging, local `.wbin` export (`WANASM01`), and `pytest`; the binaries run independently of Python. The exporters read reference model definitions (`model.py`, `t5.py`, `vae2_1.py`, `taehv.py`) from the paths in `tools/export_wbin.py` (set `WAN_REFERENCE_ROOT` to override their common parent directory). Use trusted weights only.
+
+```sh
+python3 -m pip install torch numpy einops pytest tqdm safetensors ftfy sentencepiece transformers==4.57.3 diffusers==0.35.2
+W=weights
+
+python3 tools/export_wbin.py --mode wan1.3b --src "$W/wan" \
+  --lora "$W/4step.safetensors" --lora-scale 1 --quant int8 --out build
+python3 tools/export_umt5.py build/umt5.wbin --root "$W/wan/text_encoder" \
+  --spiece "$W/wan/tokenizer/spiece.model" --mixed
+python3 tools/export_wbin.py --mode taehv --src "$W/taew2_1.pth" --quant fp16 --out build
+python3 tools/export_wbin.py --mode wan_vae --src "$W/wan_2.1_vae.safetensors" --quant fp16 --out build
+python3 tools/export_wbin.py --mode wan_vae_enc --src "$W/wan_2.1_vae.safetensors" --out build
+```
+
+The INT8 export writes `build/wan.wbin` (`wan_perflow_int8.wbin` on Hugging Face). Omit `--lora` for the base checkpoint; pass `--quant fp16` or `--quant mxfp4` where needed. In single-prompt/single-seed checks across 4-step distillates, Perflow Wan2.1-1.3B NonAR-DMD-4Step-Teacher14B with `--steps 4 --shift 5` gave the best motion and sharpness balance.
+
+## Booting from UEFI
+
+`BOOTX64.EFI` (155,648 bytes) reads the GOP framebuffer, ACPI RSDP, and memory map from firmware, then calls `ExitBootServices()`. After `ExitBootServices()`, it sets up a GDT/IDT, 4-level 2 MiB page tables, `IA32_PAT` write-combining on the framebuffer, PIT-calibrated RDTSC timing, PCI VirtIO-blk + FAT32 reading, ACPI MADT + LAPIC INIT-SIPI SMP, PS/2 input, and COM1 telemetry.
+
+On real hardware, `BOOTX64.EFI` preloads files through firmware before `ExitBootServices()` (or reads VirtIO-blk directly afterwards). `BOOTX64_UEFI_BS.EFI` (90,112 bytes) stays in UEFI Boot Services for disk I/O and MP Services throughout (e.g., on x2APIC systems). Both images are emitted directly by NASM (`asm/uefi/uefi_pe.inc`).
+
+```sh
+printf '%s\n' frames=5 height=60 width=104 threads=12 seed=1337 steps=4 > build/WAN.CFG
+python3 tools/make_uefi_img.py --out wan_uefi.img --efi build/BOOTX64.EFI \
+  --weights build/wan.wbin --taehv build/taew2_1.wbin --prompt build/prompt.bin \
+  --t5 build/umt5.wbin --cfg build/WAN.CFG
+pwsh -NoProfile -File tools/run_uefi_qemu.ps1 -Image wan_uefi.img -Cpus 12 -RamMB 12288
+```
+
+Pass both `--taehv` and `--vae` for intermediate TAEHV previews and a final Wan VAE decode. With only `TAEHV.WBIN`, TAEHV handles both. With only `WAN_VAE.WBIN`, the preview is skipped.
+
+The menu targets 60 fps. Use `intro=0` for a static menu or `music=0` to disable audio. Both options default to 1. `autotest=1` skips the menu, audio, previews and playback.
+
+Supply a ProTracker `M.K.` or `5CHN` module with `--music path.mod` to install `\MUSIC.MOD`. This takes priority over `--embed-music path.mod`, which embeds up to 6144 bytes in the EFI copy inside the disk image. An original procedurally generated 5-channel module (`examples/hypernova.mod`, MIT-licensed) is bundled in the repository for testing and demos. The player pre-renders up to 30 seconds with stereo feedback echo and loops the PCM via Intel HDA DMA at 44.1 kHz. A backward order jump ends the rendered segment. The QEMU launcher enables `intel-hda` and `hda-duplex` by default. Pass `-NoAudio` to omit both devices.
+
+For the Boot Services variant on a physical USB drive, copy `BOOTX64_UEFI_BS.EFI` to `\EFI\BOOT\BOOTX64.EFI` on a FAT32 volume alongside the weight files and `WAN.CFG`.
+
+| Key | Action |
+|---|---|
+| `M` | Toggle audio in the menu or during playback |
+| `Enter` / `Space` (start menu) | Start generation (`autostart=1` or `autotest=1` in `WAN.CFG` skips the menu) |
+| `1` / `2` / `3` | Switch resolution: 416x240, 512x320, or 832x480 |
+| `[` / `]` | Cycle length: 9, 17, 33, 49, or 81 frames |
+| `S` / `R` | Toggle 2 vs 4 steps / increment seed and regenerate |
+| `P` (or `Enter` during playback) | Enter a new text prompt (encoded on-device by UMT5-XXL) |
+| `Space` / `Left` / `Right` | Pause/resume and step frames |
+| `Esc` / `Q` | Shutdown |
+
+## Benchmarks
+
+### End-to-end inference (832x480, 17 frames)
+
+Times in seconds on the same noise input (`seed=1337`). CPU measured on an Intel Core i5-12600KF (16 threads, AVX-VNNI); GPU and PyTorch BF16 measured on an NVIDIA RTX 3090 (WSL2 for Linux CLI rows below). `Load / I/O` covers weight loading (including WSL2 cross-FS NTFS reads for Linux GPU rows), device upload, initialization, and writing the Y4M file.
+
+| Mode | Load / I/O | UMT5 (CPU) | DiT | Decoder | Total |
+|---|---:|---:|---:|---:|---:|
+| CPU, Perflow INT8, 4 steps (WanVAE FP16) | incl. in UMT5 | 11.50 | 214.30 | 56.20 | 282.00 |
+| CPU, Perflow INT8, 4 steps (WanVAE INT8) | incl. in UMT5 | 11.50 | 214.30 | 36.70 | 262.50 |
+| CPU, Perflow INT8, 4 steps (TAEHV FP16) | incl. in UMT5 | 11.50 | 214.30 | 5.70 | 231.50 |
+| GPU, Perflow FP16, 4 steps | 26.69 | 8.05 | 2.93 | 1.50 | 39.17 |
+| GPU, Perflow W8A8 + SageAttention, 4 steps | 14.40 | 8.64 | 2.05 | 1.34 | 26.43 |
+| GPU, Base CFG=5, 20 steps | 18.48 | cached | 29.50 | 1.42 | 49.40 |
+| GPU, Base CFG=5 + MagCache 0.12 + Sage, 20 steps | 20.09 | cached | 23.32 | 2.42 | 45.83 |
+| PyTorch BF16 reference, Base CFG=5, 20 steps | — | — | 33.07 | — | — |
+
+Notes: the PyTorch BF16 row is an untuned eager SDPA baseline (no `torch.compile`; a repeat run took 38.23 s for DiT). With MagCache 0.12, 4 of 20 DiT steps were skipped and 20 per-step TAEHV preview decodes were included in the DiT timer. Standalone GPU decode on the full latent took 1.367 s (WanVAE) and 0.103 s (TAEHV). On native Windows (`wan_gpu.exe --ui`, direct NVMe I/O without WSL2 9P overhead), an **832x480, 81-frame (5.06 s)** 4-step FP16 Perflow clip ran end-to-end in **44.8 s** on RTX 3090 (`6.17 s` UMT5 mixed Q5/Q6 + `28.25 s` DiT with per-step TAEHV previews + `7.88 s` 3D WanVAE + `~2.5 s` CUDA init, weight upload, and frame readback).
+
+### LoRA training on RTX 3090
+
+300 target matrices, `r=16`, `alpha=16`, `batch_size=1` (no gradient accumulation), `lr=2e-4`, `shift=3`, `seed=1337`. Peak VRAM polled every 200 ms; no post-training preview.
+
+| Dataset (832x480) | Steps | Avg s/step | Peak VRAM | Paired loss before -> after (`seed=2026`) |
+|---|---:|---:|---:|---|
+| Style images (1 RGB frame) | 80 | 0.788 | 8,533 MiB | 0.184957 -> 0.165760 (-10.38%) |
+| Video clips (17 RGB frames) | 30 | 3.622 | 10,936 MiB | 0.146294 -> 0.138253 (-5.50%) |
+| Video clips (49 RGB frames) | 300 | 17.198 | 14,068 MiB | — |
+
+Paired loss is evaluated on training clips (24 pairs for 1-frame, 8 for 17-frame) with a fresh noise seed to check optimization convergence rather than out-of-distribution generalization. The 300-step 49-frame run produced a rank-16 `.safetensors` adapter with 900 tensors (`verify_lora_comfy.py`); the paired sailboat video below shows its visual effect on a held-out prompt using identical initial noise.
+
+### UEFI: `ExitBootServices()` vs Boot Services
+
+Single-run QEMU WHPX check (12 vCPU, 12 GiB RAM, real UMT5-XXL, DiT INT8, and TAEHV weights, 192x128, 9 frames). Latent and RGB FNV-1a64 hashes matched bit-for-bit across both builds.
+
+| Input | Build | DiT (s) | GOP blit (µs) | Total (s) | Delta |
+|---|---|---:|---:|---:|---:|
+| `PROMPT.F32` | UEFI BS | 9.81 | 67 | 11.35 | — |
+| `PROMPT.F32` | UEFI EBS | 7.49 | 40 | 9.83 | -13.4% |
+| `"cat"` (UMT5) | UEFI BS | 7.77 | 45 | 15.26 | — |
+| `"cat"` (UMT5) | UEFI EBS | 5.98 | 28 | 14.03 | -8.1% |
+
+## How it works
+
+### CPU runtime (`wan.asm.bin`, `libwan_kernels.so`)
+`wan.asm.bin` links with `ld -static -nostdlib` and uses Linux syscalls directly (`mmap`, `clone`, `futex`, `openat`, `read`, `write`); `libwan_kernels.so` exposes the same CPU kernel routines as a shared library for `pytest` unit tests. Worker threads run on aligned `mmap` stacks, synchronize on a generation-counter `futex` barrier, and pull tiles from an atomic counter. GEMM uses AVX2/FMA/F16C panels (switching to AVX-VNNI for INT8 when present), UMT5 uses mixed Q5/Q6 weights (`export_umt5.py --mixed`; Q4 is also supported and is the variant hosted on Hugging Face) with an embedded SentencePiece table (28/28 exact token matches vs reference), and Wan2.1 3D VAE uses Winograd F(2x2,3x3) with a 32-slot causal feature cache. UMT5 output matches the reference at `cos >= 0.993`, with a warm forward pass of 0.45–0.88 s for 9–32 tokens on 16 threads (cold runs including weight loading take 6.17–11.50 s; see [Benchmarks](#benchmarks)). Output is written as BT.601 YUV420p Y4M.
+
+### GPU runtime (`wan_gpu.asm.bin`, `wan_gpu.exe`)
+Host orchestration, memory arenas, and file I/O stay in NASM (`asm/gpu/`). Thirteen PTX modules (`sm_86` PTX 7.8 plus lazy-loaded `sm_120a` PTX 8.7) are compressed at build time and JIT-compiled into native SASS by the NVIDIA driver via `cuModuleLoadData`. On Windows, `asm/gpu/win64_pe.inc` emits the PE32+ executable directly from NASM and `win64_abi.inc` bridges SysV-style internal routines to the Microsoft x64 ABI, importing only `kernel32.dll` and loading `nvcuda.dll` at runtime. With `--ui`, `asm/gpu/win32_ui.asm` dynamically resolves `user32.dll`, `gdi32.dll`, and `winmm.dll` to run the same `asm/ui_draw.inc` / `uefi_demo.asm` / `uefi_tracker.asm` 3D demoscene menu, 5-channel `.MOD` soundtrack (`--music`), background GPU worker with per-step TAEHV previews, 16 fps player, and optional lossless 30 fps frame+PCM capture (`--ui-record`).
+
+`safetensors_in.asm` maps raw Wan or Diffusers checkpoints (single file, comma-separated shards, directory, or `.index.json`) read-only and synthesizes an in-memory descriptor table. `upload_model` streams rows through 64 MiB staging buffers instead of allocating a second copy in VRAM, reducing peak live device allocations by 46.5% (FP16) and 75.3% (W8A8) on synthetic 1.3B weights. Arena tables handle up to 64 layers; single-block execution at 14B width (`dim=5120`, `ffn_dim=13824`, 40 heads) is verified.
+
+Inference supports FP16 (`mma.sync`), W8A8 (`--w8a8`), SageAttention (`--sage-attn`), CFG (`--cfg 5 --neg-prompt-file ...`), MagCache (`--magcache 0.12`), per-step TAEHV PPM previews (`--live-preview dir`), runtime LoRA hot-merge (`--lora`, 7.35 ms for 300 matrices at `r=16`), and Blackwell MXFP4 (`--mxfp4`, E2M1 + UE8M0 block scales with `e = floor(log2(max_abs)) - 2`, compile-verified with `ptxas` 12.8.93 (`OMMA.SF` in SASS), checked against a PyTorch numerical emulation, and rejected on SM86 (returns `-2`); untested on physical Blackwell hardware).
+
+### LoRA training and `--pack-wds`
+Dataset packing and training run from the same GPU binary. Place same-resolution Y4M or PPM clips alongside `.txt` captions (or `.bin` embeddings), pack them with the 3D VAE encoder (`kind=7`), and train:
+
+```sh
+build/wan_gpu.asm.bin --pack-wds --input-dir clips --vae-enc build/wan_2.1_vae_enc.wbin \
+  --t5 build/umt5.wbin --threads 8 --frames 17 --out video.wds
+
+build/wan_gpu.asm.bin --train --weights build/wan_base_fp16.wbin --train-data video.wds \
+  --lora-rank 16 --lora-alpha 16 --lr 2e-4 --weight-decay 0.01 --grad-clip 1.0 \
+  --warmup 20 --train-shuffle --save-every 100 \
+  --train-steps 300 --seed 1337 --shift 3 --save-lora style.safetensors
+
+python3 tools/verify_lora_comfy.py style.safetensors --rank 16
+```
+
+`flash_attn_bwd.ptx` fits both dQ and dK/dV passes in 40 KiB of shared memory with 0 bytes of local memory spills. Combined `dA`/`dB` gradients match FP32 PyTorch at `cos_sim >= 0.9999995` on `WanTiny` and block 0 of `Wan1.3B` (individually, 30/40 tensors on `WanTiny` and 8/20 on block 0 exceed a 0.001 relative L2 threshold due to FP16 accumulation). Pass `--preview-after out.y4m` with standard inference flags to render a clip right after training.
+
+https://github.com/user-attachments/assets/23e8790e-936f-439a-a3f8-de4b8e99be72
+
+LoRA training directly in `wan_gpu.asm.bin` on an RTX 3090 (run log, loss and VRAM trace).
+
+https://github.com/user-attachments/assets/2641ab26-84ea-46f4-b174-e4ae2cdce048
+
+Same seed and prompt: base Wan2.1-T2V-1.3B (left) vs LoRA adapter trained in `wan.asm` (right).
+
+## OS-free GPU execution (NVIDIA Pascal GP104)
+
+On a physical GTX 1070 (8 GiB), four INT8 DiT steps (`dmd=1`, `shift=5`) for `Wan2.1-T2V-1.3B` at `832x480`, 17 frames and `seed=123` took **332.1 s** at VBIOS boot clocks. The FP32 latent matched the CPU AVX-VNNI reference bit-for-bit (`cos_sim = 1.000000`, `max_abs_err = 0.0`, 0/499,200 differing floats) and decoded via the CPU 3D Wan2.1 VAE into a 17-frame clip. This timing covers DiT only; UMT5, TAEHV previews and final Wan VAE decoding run on CPU AVX2.
+
+The unified `BOOTX64.EFI` includes automatic GP104 detection, CPU fallback, the 3D demoscene, and the embedded `examples/hypernova.mod` Intel HDA soundtrack. To build a bootable interactive USB drive for a GP104 machine:
+
+1. Format a USB drive as **FAT32** (at least 8 GiB free for the full offline bundle including `UMT5.WBIN`, or 2 GiB without on-device text encoding).
+2. Copy `build/BOOTX64.EFI` to `\EFI\BOOT\BOOTX64.EFI`.
+3. Fetch and SHA-256-verify the official signed `linux-firmware/nvidia/gp104/` microcode with `python3 tools/fetch_gp104_fw.py`, then copy the resulting `FW/GP104/` directory to `\FW\GP104\` on the USB drive.
+4. Copy the model weights to the FAT32 root:
+   - Required: `WAN.WBIN` (`wan_perflow_int8.wbin`), `TAEHV.WBIN` (`taew2_1.wbin`), and `PROMPT.F32` (initial precomputed text embedding).
+   - Optional: `WAN_VAE.WBIN` (`wan_2.1_vae.wbin`, for full 3D Wan2.1 VAE final decode), `UMT5.WBIN` (`umt5_q4.wbin`, to type custom prompts with `P`), and `MUSIC.MOD` (overrides the embedded `hypernova.mod`).
+5. Create `\WAN.CFG` in the root (space- or newline-separated `key=value` entries; ensure `\GP104.ARM` is **absent**):
+   ```text
+   frames=5 height=60 width=104 seed=123 steps=4 dmd=1 shift=5 intro=1 music=1
+   ```
+   *(After `ExitBootServices()`, `BOOTX64.EFI` polls PS/2 (8042) for keyboard input. On modern motherboards with USB-only keyboards and no legacy USB keyboard emulation, add `autostart=1` to `WAN.CFG` to start GP104 generation automatically after USB preload.)*
+6. Disable **Secure Boot** in UEFI firmware settings and boot the USB drive in UEFI mode. Live file preload progress is shown on screen before `ExitBootServices()`; press `Enter` in the 3D menu (or use `autostart=1`) to generate on GP104 with per-step TAEHV previews and 16 fps playback via GOP.
+
+The driver checks BAR mappings and a 16 MiB Copy Engine transfer, loads signed firmware, binds Pascal compute class `0xC1C0` and dispatches direct `sm_61` SASS. NASM emits the instruction bundles directly. The separate `sm61_kernels.cubin` packages the same kernels for CUDA Driver tests on Windows.
+
+For diagnostics, `BOOTX64_GP104.EFI` writes `\GP104.LOG` on a writable test volume. **Both `BOOTX64.EFI` and `BOOTX64_GP104.EFI` honor `\GP104.ARM`: when present, automatic boot deletes the marker and `\EFI\BOOT\BOOTX64.EFI` before GPU access.** Check the boot order first; a firmware watchdog cannot guarantee recovery from a bus hang.
+
+Not implemented: PMU P0 reclocking and an `sm_61` SASS port of `WAN_VAE`.
+
+The log below was captured in one-shot armed mode (`\GP104.ARM` present on unified `BOOTX64.EFI`): DiT only, with the FP32 latent written to `GPU_LAT.F32` and decoded on CPU afterwards.
+
+<details>
+<summary><strong>Physical GTX 1070 OS-free execution log (<code>GP104.LOG</code>, 4 steps, 332.1 s)</strong></summary>
+
+```text
+[gp104] UEFI GP104 PCIe/BAR0 probe
+[gp104] Auto-mode armed: self-disarmed \EFI\BOOT\BOOTX64.EFI
+stage=PRE_GPU
+CRC32_SRC=40FC470B
+GP104_FW_CRC_OK
+B4_INPUT_OK
+GOP_BASE=00000000F1000000
+[gp104] 2MiB paging + PAT OK
+[gp104] BDF 09:00.0 10DE:1B81 CLASS=030000
+PCI_COMMAND=0007
+BAR0=00000000FC000000
+BAR1=00000000E0000000
+BAR2=00000000F0000000
+PMC_BOOT_0=134000A1
+PMC_ENABLE=40002121
+FBPS=00000004
+FBPAS_PER_FBP=00000001
+FUSE_21C14=00000000
+FUSE_21C18=00000000
+FBP_DISABLE=00000030
+BCAST_10F20C=BADF1100
+LOCAL_MEMORY_RANGE=00000208
+FBPA 00=00000800
+FBPA 01=00000800
+FBPA 02=00000800
+FBPA 03=00000800
+FBPA_SUM_MIB=8192
+VRAM_MIB=8192
+VRAM_8192_OK
+BAR1_BLOCK=00000000
+BAR2_BLOCK=40000000
+VPR_INFO_2=0000003A
+VRAM_SCRATCH=04000000
+PRAMIN_OLD=00000200
+PRAMIN_DATA=55AA1337
+PRAMIN_RW_OK
+BAR1_RW_OK
+BAR2_MMU_OK
+CE_ENGINE=00000005
+RUNLIST_ID=00000005
+RESET_BIT=00000015
+PBDMA_ID=00000002
+CRC32_SRC=40FC470B CRC32_DST=40FC470B
+DMA_CE_CRC_OK
+GOP_GR_STATUS=10021002
+GOP_BIND_ERROR=00000000
+RESET_GR_STATUS=10021002
+VPR_INFO=00000003
+WPR_INFO=08000000
+WPR_INFO_0=08000000
+WPR_INFO_1=08000001
+WPR_INFO_2=1FFFFE02
+WPR_INFO_3=00000003
+WPR_INFO_4=001D3004
+WPR_INFO_5=01EFFE05
+SEC2_CPUCTL=00000010
+PMU_CPUCTL=00000020
+FECS_CPUCTL=BADF1201
+GPCCS_CPUCTL=BADF1200
+PGRAPH_INTR=BADF1201
+PGRAPH_EXCEPTION=BADF1201
+SEC2_HWCFG=20420100
+SEC2_MAILBOX0=00000000
+PMC_ENABLE_B2=40202121
+PTOP_BASE=00084000
+PTOP_ENUM=84289E3E
+HALT_MBOX0=00000000
+VPR_AFTER=0000002A
+CBC_BASE_REG=00000000
+ACTIVE_FBPS=00000008
+WPR_SHADOW_OK
+PTOP_BASE=00400000
+PTOP_ENUM=8006183E
+GPC_CONFIG=08040003
+GPC0_TPCS=00040005
+GPC1_TPCS=00040005
+GPC2_TPCS=00040005
+GR_STATUS=00000000
+FECS_ON=00000010
+GPCCS_ON=00000010
+PTOP_BASE=00087000
+PTOP_ENUM=8C679C3E
+HALT_MBOX0=00000000
+WPR_START=00200402
+WPR_LIMIT=00200603
+SEC2_SCTL=00007021
+SEC2_INST=00000000
+SEC2_DMAIDX=00000110
+WPR2_START=1FFFFE04
+WPR2_LIMIT=00000005
+PMU_AFTER=00000020
+PMC_AFTER=4020F121
+GR_INTR=00000000
+GR_EXCEPTION=00000000
+FECS_AFTER=00000010
+GPCCS_AFTER=00000010
+ACR_PASS
+SEC2_INIT=00042001
+SEC2_Q0=01000000
+SEC2_Q0_INFO=00000080
+SEC2_Q1=01000080
+SEC2_Q1_INFO=00000080
+PES_MASK=00000777
+LS_ID=00000002
+LS_STATUS=00000000
+LS_ID=00000003
+LS_STATUS=00000000
+GRCTX_SIZE=000B8B00
+GR_ENGINE=00000000
+GR_RUNLIST=00000000
+GR_CE_MASK=00000040
+FECS_BIND_OK
+FECS_GOLDEN_OK
+PBDMA_ID=00000000
+PBDMA_BEFORE=00000000
+PBDMA_READY=00000000
+PGRAPH_0xC1C0_BOUND
+VEC_ADD_CHECKED=4096 MISMATCH=0
+SM61_COMPUTE_VEC_ADD_OK
+B4_WEIGHTS_OK
+B4_ORDERED
+B4_CONTEXT_MS=202
+B4_LAYER1_MS=2994
+B4_STEP_MS=83204
+B4_LAYER1_MS=85979
+B4_STEP_MS=166186
+B4_LAYER1_MS=168969
+B4_STEP_MS=249109
+B4_LAYER1_MS=251924
+B4_STEP_MS=332102
+B4_DIT_MS=332103
+B4_DIT_OK
+GR_CHANNEL_STOPPED
+HALT_MBOX0=0000001D
+ACR_UNLOAD_OK
+WPR_RELEASE_START=00FFFE02
+WPR_RELEASE_LIMIT=00000003
+Firmware BARs restored
+[gp104] firmware restored
+GPU_LAT.F32_OK
+[gp104] Cold reset
+```
+
+</details>
+
+## Reference
+
+<details>
+<summary><strong>Binary formats (<code>WANASM01</code>, <code>WANDAT01</code>) and extra CLI recipes</strong></summary>
+
+- **`WANASM01` (`.wbin`):** 128-byte little-endian header (`"WANASM01"`, `version=1`, `model_kind` 0=WanTiny, 1=Wan1.3B, 2=TAEHVTiny, 3=TAEHV, 4=WanVAETiny, 5=WanVAE, 6=UMT5, 7=WanVAE encoder; hyperparameters at `[16..64)`; `num_tensors` at `[64..68)`), followed by `num_tensors * 64`-byte descriptors (`id, dtype, offset, length, ndim, shape, orig_dims`). `dtype`: `0`=FP32, `2`=FP16 (16-channel packed panels, 32 B/row for CPU GEMM), `3`=INT8, `4`=MXFP4 (DiT) or UMT5 Q4 (kind 6), `5`=UMT5 lexicon blob, `6`/`7`=UMT5 packed Q5/Q6. MXFP4 stores E2M1 `[N, K_pad/2]` + UE8M0 `[N, K_pad/32]`, `K` padded to 64.
+- **`WANDAT01` (`.wds`):** 64-byte header (`<8s7I28x`: `"WANDAT01"`, `version=1`, `num_samples, F, H, W, L, D`, 28 zero bytes) followed by contiguous FP16 latent `[16, F, H, W]` + FP16 text `[L, D]` records (`2 * (16*F*H*W + L*D)` bytes each).
+
+```sh
+# CPU DMD2 schedule reusing cached prompt
+build/wan.asm.bin --weights build/wan.wbin --prompt build/prompt.bin \
+  --taehv build/taew2_1.wbin --seed 1337 --threads 16 \
+  --frames 5 --height 60 --width 104 --dmd --timesteps 1000,757,522,250 --out dmd.y4m
+
+# GPU W8A8 + SageAttention (4-step Perflow)
+build/wan_gpu.asm.bin --weights build/wan.wbin --w8a8 --sage-attn \
+  --t5 build/umt5.wbin --prompt-text "A red kite flying over the ocean" \
+  --vae build/wan_2.1_vae.wbin --frames 5 --height 60 --width 104 \
+  --steps 4 --shift 5 --seed 1337 --threads 6 --out int8.y4m
+
+# GPU Base CFG=5 + MagCache + per-step TAEHV previews
+mkdir -p build/preview
+build/wan_gpu.asm.bin --weights build/wan_base_fp16.wbin --steps 20 --shift 3 --cfg 5 \
+  --prompt build/prompt.bin --neg-prompt-file build/negative.bin \
+  --vae build/wan_2.1_vae.wbin --taehv build/taew2_1.wbin \
+  --magcache 0.12 --sage-attn --live-preview build/preview \
+  --frames 5 --height 60 --width 104 --seed 1337 --out cached.y4m
+
+# Python WDS packer (for MP4/PNG/JPG inputs)
+HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO python3 tools/pack_train_clip.py \
+  --input clips --frames 17 --vae vae.safetensors --umt5 pipeline --out style.wds
+```
+
+</details>
+
+<details>
+<summary><strong>Codebase map (72 files, 39,328 lines) and pytest suites</strong></summary>
+
+| Directory | Files | Lines | Contents |
+|---|---:|---:|---|
+| `asm/kernels/` | 8 | 4,224 | `gemm_avx2`, `gemm_q4`, `attention`, `winograd`, `decoder_nhwc`, `conv2d_im2col`, `norms_rope`, `math_avx2` |
+| `asm/models/` | 4 | 2,314 | `umt5_enc`, `wan_dit`, `wan_vae_dec`, `taehv_dec` |
+| `asm/sys/` | 5 | 1,378 | `linux_syscalls.inc`, `memory`, `start`, `threads`, `y4m` |
+| `asm/uefi/` + `asm/uefi_boot.asm` + `asm/ui_draw.inc` | 21 | 12,284 | `ui_draw.inc`, `uefi_pe.inc`, `uefi_sys`, `uefi_demo`, `uefi_tracker`, `uefi_audio_hda`, `uefi_ebs_{sys,disk,fat32,smp,ps2}`, `timing`, `uefi_gp104_probe` + `gp104_*.inc` |
+| `asm/gpu/` + `core.asm` + `gpu_core.asm` + `win64_gpu.asm` | 21 | 11,892 | `gpu_start`, `win32_ui`, `wan_dit_gpu`, `wan_train_gpu`, `lora`, `safetensors_{in,out}`, `wan_vae_{gpu,enc_gpu}`, `y4m_in`, `cuda_drv`, `win64_{pe,abi,sys}`, `sm61_*` |
+| `asm/gpu/ptx/` | 13 | 7,236 | `gemm_fp16`, `gemm_w8a8`, `gemm_mxfp4_sm120`, `flash_attn_{fwd,bwd}`, `sage_attn_fwd`, `vae_conv3d`, `implicit`, `norms_{rope,bwd}`, `sampling`, `lora`, `adamw_lora` |
+| **Total** | **72** | **39,328** | **32,092 lines NASM (59 files) + 7,236 lines PTX (13 files)** |
+
+Running tests:
+
+```sh
+# Linux / WSL2
+HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO PYTHONPATH=.:tools:tests python3 -m pytest -q --tb=short tests
+```
+
+```powershell
+# Windows x64 (native wan_gpu.exe; Linux parity test uses WSL2 Ubuntu-24.04)
+python -m pytest -q --tb=short tests/test_win64_gpu.py
+```
+
+Optional env vars for full-weight parity tests: `WAN_REFERENCE_ROOT`, `UMT5_CASES`, `UMT5_WBIN`, `WAN_BASE_MODEL`, `WAN_PERFLOW_LORA`, `WAN_STYLE_LORA`, `WAN_REF_DIR`.
+
+</details>
+
+## Limitations
+
+- GP104 enforces hardware signature verification on Falcon microcode, so OS-free GPU execution requires official `linux-firmware/nvidia/gp104/` blobs placed on FAT32 outside this repository.
+- UEFI EBS/BS comparisons and several CLI timings are single runs without multi-trial variance bounds.
+- 14B streaming upload and geometry were verified on synthetic weights and a single 14B block rather than a full 40-layer checkpoint.
+- Current GPU PTX targets `sm_86`+ (`sm_120a` for MXFP4); Pascal `sm_61` uses direct SASS verified on a physical GTX 1070.
+
+## Credits & License
+
+References and upstream projects: **Wan2.1** (Alibaba), **TAEHV** (madebyollin), **SageAttention**, **MagCache**, **Perflow DMD** (`NonAR-DMD-4Step-Teacher14B`), **Linux `nouveau`** (`nvkm`), and **MaxAs** (Scott Gray).
+
+The `wan.asm` source code is released under the [MIT License](LICENSE). Model weights, derived checkpoints, and GPU firmware remain subject to their respective upstream licenses.

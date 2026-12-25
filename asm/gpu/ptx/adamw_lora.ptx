@@ -1,0 +1,339 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// dst = (x + scale*y) * gate. x, optional y and gate are FP32.
+// Flags select float output (1), tanh GELU (2), add half residual (4).
+.visible .entry train_mix(.param .align 8 .b8 args[72])
+{
+.reg .b64 a,b,c,g,r;
+.reg .u32 i,j,n,d,flags;
+.reg .f32 x,y,s;
+.reg .b16 h;
+.reg .pred p;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u64 c,[args+16];
+ld.param.u32 n,[args+24]; ld.param.f32 s,[args+32]; ld.param.u32 flags,[args+40];
+ld.param.u64 g,[args+48]; ld.param.u32 d,[args+56]; ld.param.u64 r,[args+64];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n; @p ret;
+mad.wide.u32 a,i,4,a; ld.global.f32 x,[a];
+setp.eq.u64 p,b,0; @p bra Scale;
+mad.wide.u32 b,i,4,b; ld.global.f32 y,[b]; fma.rn.f32 x,y,s,x; bra Gate;
+Scale:
+mul.f32 x,x,s;
+Gate:
+setp.eq.u64 p,g,0; @p bra Act;
+rem.u32 j,i,d; mad.wide.u32 g,j,4,g; ld.global.f32 y,[g]; mul.f32 x,x,y;
+Act:
+and.b32 j,flags,2; setp.eq.u32 p,j,0; @p bra Residual;
+mul.f32 y,x,x; mul.f32 y,y,x; fma.rn.f32 y,y,0f3d372713,x;
+mul.f32 y,y,0f3f4c422a; mul.f32 y,y,0fc038aa3b; ex2.approx.f32 y,y;
+add.f32 y,y,0f3f800000; div.approx.f32 x,x,y;
+Residual:
+and.b32 j,flags,4; setp.eq.u32 p,j,0; @p bra Store;
+mad.wide.u32 r,i,2,r; ld.global.b16 h,[r]; cvt.f32.f16 y,h; add.f32 x,x,y;
+Store:
+and.b32 j,flags,1; setp.eq.u32 p,j,0;
+@p mad.wide.u32 c,i,2,c; @p cvt.rn.f16.f32 h,x; @p st.global.b16 [c],h;
+@!p mad.wide.u32 c,i,4,c; @!p st.global.f32 [c],x;
+ret;
+}
+
+// Grid (N/64, M/64), 128 threads. B[M,R], A[R,N] and W[M,N].
+// Each warp owns 32x32 outputs. Stage one 16-row strip of A at a
+// time, padding each row by a sector for conflict-free transpose.
+.visible .entry lora_hot_merge_fp16(.param .align 8 .b8 args[64])
+{
+.reg .b64 B,A,W,bp,ap,stride,step,w<4>;
+.reg .b32 packed<16>,kind,rb,wb,remaining;
+.reg .pred bf;
+ld.param.u32 kind,[args+56]; setp.ne.u32 bf,kind,0;
+.reg .b32 t,l,i,j,k,m,n,r,u,v,a<8>,b<8>,sm,rd,wr,z;
+.reg .f32 f<32>,scale,x,y;
+.reg .b16 h,g;
+.reg .pred p;
+.shared .align 16 .b8 tile[18432];
+ld.param.u64 B,[args]; ld.param.u64 A,[args+8]; ld.param.u64 W,[args+16];
+ld.param.u32 n,[args+32]; ld.param.u32 r,[args+40]; ld.param.f32 scale,[args+48];
+// A null W selects a device array of argument blocks indexed by grid Z.
+setp.ne.u64 p,W,0; @p bra Direct;
+mov.u32 z,%ctaid.z; mad.wide.u32 A,z,64,B;
+ld.global.u64 B,[A]; ld.global.u64 W,[A+16];
+ld.global.u32 n,[A+32]; ld.global.u32 r,[A+40]; ld.global.f32 scale,[A+48];
+ld.global.u32 kind,[A+56]; setp.ne.u32 bf,kind,0;
+ld.global.u64 A,[A+8];
+Direct:
+mov.u32 t,%tid.x; mov.u32 l,%laneid;
+mov.u32 j,%ctaid.x; shl.b32 j,j,6;
+mov.u32 i,%ctaid.y; shl.b32 i,i,6;
+shr.u32 u,t,3; and.b32 v,t,7; mad.lo.u32 z,u,9,v;
+mov.u32 sm,tile; shl.b32 z,z,4; add.u32 wr,sm,z;
+mad.lo.u32 u,u,n,j; mad.lo.u32 u,v,8,u; mad.wide.u32 ap,u,2,A;
+mul.wide.u32 stride,n,32;
+and.b32 u,t,32; add.u32 j,j,u;
+and.b32 v,l,15; mad.lo.u32 v,v,72,u; shr.u32 u,l,4;
+mad.lo.u32 v,u,8,v; shl.b32 v,v,1; add.u32 rd,sm,v;
+shr.u32 u,t,1; and.b32 v,t,1;
+mad.lo.u32 z,u,9,v; mad.lo.u32 wb,z,16,sm;
+add.u32 u,u,i; mad.lo.u32 u,u,r,0; mad.lo.u32 u,v,8,u; mad.wide.u32 bp,u,2,B;
+and.b32 u,t,64; shr.u32 u,u,1; add.u32 i,i,u;
+and.b32 v,l,15; add.u32 v,v,u; shr.u32 u,l,4;
+mad.lo.u32 v,v,9,u; mad.lo.u32 rb,v,16,sm;
+shr.u32 u,l,2; add.u32 i,i,u; and.b32 v,l,3; shl.b32 v,v,1;
+mad.lo.u32 u,v,4,j; mad.lo.u32 u,i,n,u; mad.wide.u32 w0,u,2,W;
+mul.wide.u32 step,n,16;
+ld.global.v4.b32 {packed0,packed1,packed2,packed3},[w0];
+add.u64 w1,w0,step;
+ld.global.v4.b32 {packed4,packed5,packed6,packed7},[w1];
+add.u64 w2,w1,step;
+ld.global.v4.b32 {packed8,packed9,packed10,packed11},[w2];
+add.u64 w3,w2,step;
+ld.global.v4.b32 {packed12,packed13,packed14,packed15},[w3];
+mov.u32 k,0;
+mov.b64 {f0,f1},0;
+mov.b64 {f2,f3},0;
+mov.b64 {f4,f5},0;
+mov.b64 {f6,f7},0;
+mov.b64 {f8,f9},0;
+mov.b64 {f10,f11},0;
+mov.b64 {f12,f13},0;
+mov.b64 {f14,f15},0;
+mov.b64 {f16,f17},0;
+mov.b64 {f18,f19},0;
+mov.b64 {f20,f21},0;
+mov.b64 {f22,f23},0;
+mov.b64 {f24,f25},0;
+mov.b64 {f26,f27},0;
+mov.b64 {f28,f29},0;
+mov.b64 {f30,f31},0;
+LOOP:
+sub.u32 remaining,r,k; setp.lt.u32 p,remaining,64; @p bra Strip;
+// Four strips in flight. Both padded operands fit in the epilogue tile.
+bar.sync 0;
+cp.async.cg.shared.global [wr+0],[ap],16;
+cp.async.cg.shared.global [wb+9216],[bp+0],16;
+add.u64 ap,ap,stride;
+cp.async.cg.shared.global [wr+2304],[ap],16;
+cp.async.cg.shared.global [wb+9248],[bp+32],16;
+add.u64 ap,ap,stride;
+cp.async.cg.shared.global [wr+4608],[ap],16;
+cp.async.cg.shared.global [wb+9280],[bp+64],16;
+add.u64 ap,ap,stride;
+cp.async.cg.shared.global [wr+6912],[ap],16;
+cp.async.cg.shared.global [wb+9312],[bp+96],16;
+add.u64 ap,ap,stride;
+cp.async.commit_group;
+cp.async.wait_group 0;
+bar.sync 0;
+mov.u32 z,4;
+add.u64 bp,bp,128;
+bra Compute;
+Strip:
+ld.global.v4.b32 {a0,a1,a2,a3},[ap];
+ld.global.v4.b32 {b0,b1,b2,b3},[bp];
+bar.sync 0;
+st.shared.v4.b32 [wr],{a0,a1,a2,a3};
+st.shared.v4.b32 [wb+9216],{b0,b1,b2,b3};
+mov.u32 z,1;
+add.u64 ap,ap,stride; add.u64 bp,bp,32;
+bar.sync 0;
+Compute:
+ldmatrix.sync.aligned.m8n8.x4.shared.b16 {b0,b1,b2,b3},[rb+9216];
+ldmatrix.sync.aligned.m8n8.x4.shared.b16 {b4,b5,b6,b7},[rb+11520];
+ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {a0,a1,a2,a3},[rd];
+ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {a4,a5,a6,a7},[rd+32];
+@bf bra BF;
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f0,f1,f2,f3},{b0,b1,b2,b3},{a0,a1},{f0,f1,f2,f3};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f4,f5,f6,f7},{b0,b1,b2,b3},{a2,a3},{f4,f5,f6,f7};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f8,f9,f10,f11},{b0,b1,b2,b3},{a4,a5},{f8,f9,f10,f11};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f12,f13,f14,f15},{b0,b1,b2,b3},{a6,a7},{f12,f13,f14,f15};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f16,f17,f18,f19},{b4,b5,b6,b7},{a0,a1},{f16,f17,f18,f19};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f20,f21,f22,f23},{b4,b5,b6,b7},{a2,a3},{f20,f21,f22,f23};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f24,f25,f26,f27},{b4,b5,b6,b7},{a4,a5},{f24,f25,f26,f27};
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {f28,f29,f30,f31},{b4,b5,b6,b7},{a6,a7},{f28,f29,f30,f31};
+bra Next;
+BF:
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f0,f1,f2,f3},{b0,b1,b2,b3},{a0,a1},{f0,f1,f2,f3};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f4,f5,f6,f7},{b0,b1,b2,b3},{a2,a3},{f4,f5,f6,f7};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f8,f9,f10,f11},{b0,b1,b2,b3},{a4,a5},{f8,f9,f10,f11};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f12,f13,f14,f15},{b0,b1,b2,b3},{a6,a7},{f12,f13,f14,f15};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f16,f17,f18,f19},{b4,b5,b6,b7},{a0,a1},{f16,f17,f18,f19};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f20,f21,f22,f23},{b4,b5,b6,b7},{a2,a3},{f20,f21,f22,f23};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f24,f25,f26,f27},{b4,b5,b6,b7},{a4,a5},{f24,f25,f26,f27};
+mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {f28,f29,f30,f31},{b4,b5,b6,b7},{a6,a7},{f28,f29,f30,f31};
+Next:
+add.u32 k,k,16; sub.u32 z,z,1;
+setp.eq.u32 p,z,0; @p bra Consumed;
+add.u32 rd,rd,2304; add.u32 rb,rb,32; bra Compute;
+Consumed:
+setp.ge.u32 p,remaining,64;
+@p sub.u32 rd,rd,6912; @p sub.u32 rb,rb,96;
+setp.lt.u32 p,k,r; @p bra LOOP;
+// Rearrange the distributed MMA fragments into aligned eight-half sectors.
+bar.sync 0;
+shr.u32 v,t,5; mad.lo.u32 sm,v,4608,sm;
+shr.u32 u,l,2; mad.lo.u32 wr,u,144,sm;
+and.b32 u,l,3; mad.lo.u32 wr,u,8,wr;
+st.shared.v2.f32 [wr+0],{f0,f1};
+st.shared.v2.f32 [wr+32],{f4,f5};
+st.shared.v2.f32 [wr+64],{f8,f9};
+st.shared.v2.f32 [wr+96],{f12,f13};
+st.shared.v2.f32 [wr+1152],{f2,f3};
+st.shared.v2.f32 [wr+1184],{f6,f7};
+st.shared.v2.f32 [wr+1216],{f10,f11};
+st.shared.v2.f32 [wr+1248],{f14,f15};
+st.shared.v2.f32 [wr+2304],{f16,f17};
+st.shared.v2.f32 [wr+2336],{f20,f21};
+st.shared.v2.f32 [wr+2368],{f24,f25};
+st.shared.v2.f32 [wr+2400],{f28,f29};
+st.shared.v2.f32 [wr+3456],{f18,f19};
+st.shared.v2.f32 [wr+3488],{f22,f23};
+st.shared.v2.f32 [wr+3520],{f26,f27};
+st.shared.v2.f32 [wr+3552],{f30,f31};
+bar.warp.sync 0xffffffff;
+and.b32 i,i,0xffffffe0; and.b32 j,j,0xffffffe0;
+shr.u32 u,l,2; and.b32 v,l,3;
+mad.lo.u32 rd,u,144,sm; mad.lo.u32 rd,v,32,rd;
+ld.shared.v4.f32 {f0,f1,f2,f3},[rd+0];
+ld.shared.v4.f32 {f4,f5,f6,f7},[rd+16];
+mov.b32 {h,g},packed0; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f0,scale,x; fma.rn.f32 y,f1,scale,y;
+cvt.rn.f16x2.f32 b0,y,x;
+mov.b32 {h,g},packed1; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f2,scale,x; fma.rn.f32 y,f3,scale,y;
+cvt.rn.f16x2.f32 b1,y,x;
+mov.b32 {h,g},packed2; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f4,scale,x; fma.rn.f32 y,f5,scale,y;
+cvt.rn.f16x2.f32 b2,y,x;
+mov.b32 {h,g},packed3; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f6,scale,x; fma.rn.f32 y,f7,scale,y;
+cvt.rn.f16x2.f32 b3,y,x;
+st.global.v4.b32 [w0],{b0,b1,b2,b3};
+ld.shared.v4.f32 {f0,f1,f2,f3},[rd+1152];
+ld.shared.v4.f32 {f4,f5,f6,f7},[rd+1168];
+mov.b32 {h,g},packed4; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f0,scale,x; fma.rn.f32 y,f1,scale,y;
+cvt.rn.f16x2.f32 b0,y,x;
+mov.b32 {h,g},packed5; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f2,scale,x; fma.rn.f32 y,f3,scale,y;
+cvt.rn.f16x2.f32 b1,y,x;
+mov.b32 {h,g},packed6; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f4,scale,x; fma.rn.f32 y,f5,scale,y;
+cvt.rn.f16x2.f32 b2,y,x;
+mov.b32 {h,g},packed7; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f6,scale,x; fma.rn.f32 y,f7,scale,y;
+cvt.rn.f16x2.f32 b3,y,x;
+st.global.v4.b32 [w1],{b0,b1,b2,b3};
+ld.shared.v4.f32 {f0,f1,f2,f3},[rd+2304];
+ld.shared.v4.f32 {f4,f5,f6,f7},[rd+2320];
+mov.b32 {h,g},packed8; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f0,scale,x; fma.rn.f32 y,f1,scale,y;
+cvt.rn.f16x2.f32 b0,y,x;
+mov.b32 {h,g},packed9; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f2,scale,x; fma.rn.f32 y,f3,scale,y;
+cvt.rn.f16x2.f32 b1,y,x;
+mov.b32 {h,g},packed10; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f4,scale,x; fma.rn.f32 y,f5,scale,y;
+cvt.rn.f16x2.f32 b2,y,x;
+mov.b32 {h,g},packed11; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f6,scale,x; fma.rn.f32 y,f7,scale,y;
+cvt.rn.f16x2.f32 b3,y,x;
+st.global.v4.b32 [w2],{b0,b1,b2,b3};
+ld.shared.v4.f32 {f0,f1,f2,f3},[rd+3456];
+ld.shared.v4.f32 {f4,f5,f6,f7},[rd+3472];
+mov.b32 {h,g},packed12; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f0,scale,x; fma.rn.f32 y,f1,scale,y;
+cvt.rn.f16x2.f32 b0,y,x;
+mov.b32 {h,g},packed13; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f2,scale,x; fma.rn.f32 y,f3,scale,y;
+cvt.rn.f16x2.f32 b1,y,x;
+mov.b32 {h,g},packed14; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f4,scale,x; fma.rn.f32 y,f5,scale,y;
+cvt.rn.f16x2.f32 b2,y,x;
+mov.b32 {h,g},packed15; cvt.f32.f16 x,h; cvt.f32.f16 y,g;
+fma.rn.f32 x,f6,scale,x; fma.rn.f32 y,f7,scale,y;
+cvt.rn.f16x2.f32 b3,y,x;
+st.global.v4.b32 [w3],{b0,b1,b2,b3};
+ret;
+}
+
+// FP32 gradient, shared scalar sum of squares, count.
+.visible .entry grad_l2_norm_reduce(.param .align 8 .b8 args[24])
+{
+.reg .b64 a,b;
+.reg .b32 i,j,n;
+.reg .f32 x,y;
+.reg .pred p;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u32 n,[args+16];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+mad.wide.u32 a,i,4,a; mov.f32 x,0f00000000;
+setp.lt.u32 p,i,n; @p ld.global.f32 x,[a]; mul.f32 x,x,x;
+shfl.sync.down.b32 y,x,16,31,0xffffffff; add.f32 x,x,y;
+shfl.sync.down.b32 y,x,8,31,0xffffffff; add.f32 x,x,y;
+shfl.sync.down.b32 y,x,4,31,0xffffffff; add.f32 x,x,y;
+shfl.sync.down.b32 y,x,2,31,0xffffffff; add.f32 x,x,y;
+shfl.sync.down.b32 y,x,1,31,0xffffffff; add.f32 x,x,y;
+and.b32 j,j,31; setp.eq.u32 p,j,0; @p red.global.add.f32 [b],x;
+ret;
+}
+
+// master, gradient, m, v, half mirror, count, lr, wd, clip,
+// beta1, beta2, inverse bias corrections 1 and 2, epsilon.
+.visible .entry adamw_step_fp32(.param .align 8 .b8 args[112])
+{
+.reg .b64 a,b,c,d,e;
+.reg .b32 i,j,n;
+.reg .f32 w,g,m,v,lr,wd,clip,b1,b2,c1,c2,eps,x,y;
+.reg .b16 h;
+.reg .pred p;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u64 c,[args+16];
+ld.param.u64 d,[args+24]; ld.param.u64 e,[args+32]; ld.param.u32 n,[args+40];
+ld.param.f32 lr,[args+48]; ld.param.f32 wd,[args+56]; ld.param.f32 clip,[args+64];
+ld.param.f32 b1,[args+72]; ld.param.f32 b2,[args+80]; ld.param.f32 c1,[args+88];
+ld.param.f32 c2,[args+96]; ld.param.f32 eps,[args+104];
+mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n; @p ret;
+mad.wide.u32 a,i,4,a; mad.wide.u32 b,i,4,b; mad.wide.u32 c,i,4,c;
+mad.wide.u32 d,i,4,d; mad.wide.u32 e,i,2,e;
+ld.global.f32 w,[a]; ld.global.f32 g,[b]; ld.global.f32 m,[c]; ld.global.f32 v,[d];
+mul.f32 g,g,clip; sub.f32 x,0f3f800000,b1; mul.f32 x,x,g; fma.rn.f32 m,m,b1,x;
+mul.f32 g,g,g; sub.f32 x,0f3f800000,b2; mul.f32 x,x,g; fma.rn.f32 v,v,b2,x;
+st.global.f32 [c],m; st.global.f32 [d],v;
+mul.f32 x,m,c1; mul.f32 y,v,c2; sqrt.rn.f32 y,y; add.f32 y,y,eps;
+div.rn.f32 x,x,y; fma.rn.f32 x,w,wd,x; neg.f32 lr,lr; fma.rn.f32 w,lr,x,w;
+cvt.rn.f16.f32 h,w; st.global.f32 [a],w; st.global.b16 [e],h;
+ret;
+}
+
+// Short matrix products without rounding intermediate adjoints to half.
+// flags: 1 = A is half, 2 = B is half, 4 = transpose A, 8 = transpose B.
+.visible .entry train_small(.param .align 8 .b8 args[56])
+{
+.reg .b64 a,b,c,pa,pb;
+.reg .b32 i,j,k,m,n,d,t,f,u,v,l;
+.reg .f32 x,y,s;
+.reg .pred p,ah,bh,ta,tb;
+.reg .b16 h;
+ld.param.u64 a,[args]; ld.param.u64 b,[args+8]; ld.param.u64 c,[args+16];
+ld.param.u32 m,[args+24]; ld.param.u32 n,[args+32]; ld.param.u32 d,[args+40];
+ld.param.u32 f,[args+48];
+mov.u32 i,%ctaid.y; mov.u32 j,%ctaid.x; mov.u32 t,%tid.x;
+mad.lo.u32 j,j,128,t; setp.ge.u32 p,j,n; @p ret;
+mad.lo.u32 l,i,n,j; mad.wide.u32 c,l,4,c;
+and.b32 t,f,1; setp.ne.u32 ah,t,0;
+and.b32 t,f,2; setp.ne.u32 bh,t,0;
+and.b32 t,f,4; setp.ne.u32 ta,t,0;
+and.b32 t,f,8; setp.ne.u32 tb,t,0;
+mov.u32 k,0; mov.f32 s,0f00000000;
+Dot:
+@ta mad.lo.u32 u,k,m,i; @!ta mad.lo.u32 u,i,d,k;
+@tb mad.lo.u32 v,j,d,k; @!tb mad.lo.u32 v,k,n,j;
+@ah mad.wide.u32 pa,u,2,a; @!ah mad.wide.u32 pa,u,4,a;
+@bh mad.wide.u32 pb,v,2,b; @!bh mad.wide.u32 pb,v,4,b;
+@ah ld.global.b16 h,[pa]; @ah cvt.f32.f16 x,h; @!ah ld.global.f32 x,[pa];
+@bh ld.global.b16 h,[pb]; @bh cvt.f32.f16 y,h; @!bh ld.global.f32 y,[pb];
+fma.rn.f32 s,x,y,s;
+add.u32 k,k,1; setp.lt.u32 p,k,d; @p bra Dot;
+st.global.f32 [c],s;
+ret;
+}

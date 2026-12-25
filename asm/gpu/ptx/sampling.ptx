@@ -1,0 +1,231 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// a:u64 b:u64 n:u32 k:u32 m:u32 c:u64 d:u64
+.visible .entry unpack_weights(.param .align 8 .b8 args[56])
+{
+.reg .b64 a,b,c,d,e,t;
+.reg .b32 i,j,k,n,m,u,v,w,l,r;
+.reg .b16 h;
+.reg .f32 x,y,z,f,g,q;
+.reg .pred p;
+ld.param.u64 a,[args+0];
+ld.param.u64 b,[args+8];
+ld.param.u32 n,[args+16];
+ld.param.u32 k,[args+24];
+ld.param.u32 m,[args+32];
+ld.param.u64 c,[args+40];
+ld.param.u64 d,[args+48];
+mov.u32 i,%ctaid.x;
+mov.u32 j,%tid.x;
+mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n;
+@p ret;
+// Input panels [N/16,K,16] or [N/16,K/4,16,4].
+div.u32 r,i,k;
+rem.u32 j,i,k;
+and.b32 l,r,15;
+and.b32 u,r,0xfffffff0;
+setp.eq.u32 p,m,3;
+@p bra INT8;
+add.u32 v,k,1;
+and.b32 v,v,0xfffffffe;
+mad.lo.u32 w,u,v,l;
+mad.lo.u32 w,j,16,w;
+mad.wide.u32 t,w,2,a;
+ld.global.b16 h,[t];
+bra STORE;
+INT8:
+add.u32 v,k,3;
+and.b32 v,v,0xfffffffc;
+and.b32 w,j,0xfffffffc;
+and.b32 j,j,3;
+mad.lo.u32 j,l,4,j;
+mad.lo.u32 j,w,16,j;
+mad.lo.u32 j,u,v,j;
+cvt.u64.u32 t,j;
+add.u64 t,a,t;
+ld.global.s8 v,[t];
+setp.eq.u64 p,d,0;
+@p bra DEQUANT;
+cvt.u64.u32 t,i;
+add.u64 t,d,t;
+st.global.u8 [t],v;
+setp.eq.u64 p,b,0;
+@p ret;
+DEQUANT:
+cvt.rn.f32.s32 x,v;
+mad.wide.u32 t,r,4,c;
+ld.global.f32 y,[t];
+mul.f32 x,x,y;
+cvt.rn.f16.f32 h,x;
+STORE:
+mad.wide.u32 t,i,2,b;
+st.global.b16 [t],h;
+ret;
+}
+
+// a:u64 b:u64 n:u32 c:u64 d:u64 e:u64 f:f32 g:f32 q:f32 u:u32
+.visible .entry denoise(.param .align 8 .b8 args[80])
+{
+.reg .b64 a,b,c,d,e,t;
+.reg .b32 i,j,k,n,m,u,v,w,l,r;
+.reg .b16 h;
+.reg .f32 x,y,z,f,g,q;
+.reg .pred p;
+ld.param.u64 a,[args+0];
+ld.param.u64 b,[args+8];
+ld.param.u32 n,[args+16];
+ld.param.u64 c,[args+24];
+ld.param.u64 d,[args+32];
+ld.param.u64 e,[args+40];
+ld.param.f32 f,[args+48];
+ld.param.f32 g,[args+56];
+ld.param.f32 q,[args+64];
+ld.param.u32 u,[args+72];
+mov.u32 i,%ctaid.x;
+mov.u32 j,%tid.x;
+mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n;
+@p ret;
+// latent, positive, count, negative, x0, next noise, cfg, dt, sigma, mode
+mad.wide.u32 t,i,4,b;
+ld.global.f32 y,[t];
+setp.eq.u64 p,c,0;
+@!p mad.wide.u32 t,i,4,c;
+@!p ld.global.f32 z,[t];
+@!p sub.f32 y,y,z;
+@!p fma.rn.f32 y,y,f,z;
+mad.wide.u32 t,i,4,a;
+ld.global.f32 x,[t];
+neg.f32 q,q;
+fma.rn.f32 z,q,y,x;
+mad.wide.u32 b,i,4,d;
+st.global.f32 [b],z;
+fma.rn.f32 x,g,y,x;
+setp.eq.u32 p,u,1;
+@p mov.f32 x,y;
+setp.eq.u32 p,u,2;
+@p mov.f32 x,z;
+setp.eq.u64 p,e,0;
+@!p mad.wide.u32 b,i,4,e;
+@!p ld.global.f32 y,[b];
+@!p sub.f32 y,y,z;
+@!p fma.rn.f32 x,g,y,z;
+st.global.f32 [t],x;
+ret;
+}
+
+// a:u64 b:u64 n:u32 c:u64 f:f32 u:u32
+.visible .entry delta_cache(.param .align 8 .b8 args[48])
+{
+.reg .b64 a,b,c,d,e,t;
+.reg .b32 i,j,k,n,m,u,v,w,l,r;
+.reg .b16 h;
+.reg .f32 x,y,z,f,g,q;
+.reg .pred p;
+ld.param.u64 a,[args+0];
+ld.param.u64 b,[args+8];
+ld.param.u32 n,[args+16];
+ld.param.u64 c,[args+24];
+ld.param.f32 f,[args+32];
+ld.param.u32 u,[args+40];
+mov.u32 i,%ctaid.x;
+mov.u32 j,%tid.x;
+mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n;
+@p ret;
+mad.wide.u32 a,i,2,a;
+mad.wide.u32 b,i,2,b;
+mad.wide.u32 c,i,4,c;
+ld.global.b16 h,[b];
+cvt.f32.f16 x,h;
+setp.eq.u32 p,u,0;
+@p ld.global.b16 h,[a];
+@p cvt.f32.f16 y,h;
+@p sub.f32 y,y,x;
+@p st.global.f32 [c],y;
+@!p ld.global.f32 y,[c];
+@!p fma.rn.f32 x,y,f,x;
+@!p cvt.rn.f16.f32 h,x;
+@!p st.global.b16 [a],h;
+ret;
+}
+
+// a:u64 b:u64 n:u32
+.visible .entry silu_half(.param .align 8 .b8 args[24])
+{
+.reg .b64 a,b,c,d,e,t;
+.reg .b32 i,j,k,n,m,u,v,w,l,r;
+.reg .b16 h;
+.reg .f32 x,y,z,f,g,q;
+.reg .pred p;
+ld.param.u64 a,[args+0];
+ld.param.u64 b,[args+8];
+ld.param.u32 n,[args+16];
+mov.u32 i,%ctaid.x;
+mov.u32 j,%tid.x;
+mad.lo.u32 i,i,256,j;
+setp.ge.u32 p,i,n;
+@p ret;
+mad.wide.u32 a,i,4,a;
+ld.global.f32 x,[a];
+mul.f32 y,x,0fbfb8aa3b;
+ex2.approx.f32 y,y;
+add.f32 y,y,0f3f800000;
+div.rn.f32 x,x,y;
+cvt.rn.f16.f32 h,x;
+mad.wide.u32 b,i,2,b;
+st.global.b16 [b],h;
+ret;
+}
+
+
+// Slots: raw row-major source, destination, count, source format
+// (0 half, 1 bf16, 2 float), destination WBIN type (0 float, 2 half).
+.visible .entry cast_weights(.param .align 8 .b8 args[40])
+{
+    .reg .u64 src, dst;
+    .reg .u32 i, n, fmt, kind, x, y, z, w;
+    .reg .pred p, wide;
+    .reg .f32 f;
+    .reg .b16 h;
+    ld.param.u64 src, [args];
+    ld.param.u64 dst, [args+8];
+    ld.param.u32 n, [args+16];
+    ld.param.u32 fmt, [args+24];
+    ld.param.u32 kind, [args+32];
+    mov.u32 i, %ctaid.x;
+    mov.u32 x, %tid.x;
+    mad.lo.u32 i, i, 256, x;
+    setp.ge.u32 p, i, n;
+    @p ret;
+    setp.eq.u32 wide, fmt, 2;
+    selp.u32 x, 4, 2, wide;
+    mad.wide.u32 src, i, x, src;
+    ld.global.u8 x, [src];
+    ld.global.u8 y, [src+1];
+    shl.b32 y, y, 8;
+    or.b32 x, x, y;
+    setp.eq.u32 p, fmt, 0;
+    @p cvt.u16.u32 h, x;
+    @p cvt.f32.f16 f, h;
+    @p bra STORE;
+    @!wide shl.b32 x, x, 16;
+    @wide ld.global.u8 z, [src+2];
+    @wide ld.global.u8 w, [src+3];
+    @wide shl.b32 z, z, 16;
+    @wide shl.b32 w, w, 24;
+    @wide or.b32 x, x, z;
+    @wide or.b32 x, x, w;
+    mov.b32 f, x;
+STORE:
+    setp.eq.u32 p, kind, 0;
+    @p mad.wide.u32 dst, i, 4, dst;
+    @p st.global.f32 [dst], f;
+    @p ret;
+    cvt.rn.f16.f32 h, f;
+    mad.wide.u32 dst, i, 2, dst;
+    st.global.b16 [dst], h;
+}

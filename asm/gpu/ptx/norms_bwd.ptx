@@ -1,0 +1,285 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// Slots: *X *dY *dX D eps *gamma
+// One warp per row. Project dY off the normalized input.
+.visible .entry wan_rmsnorm_bwd(.param .align 8 .b8 args[48])
+{
+.reg .b64 gx, gy, gz, gamma, ptr;
+.reg .u32 row, width, base, i, lane, maskbit;
+.reg .b16 h;
+.reg .pred more, affine;
+.reg .f32 eps, d, x, dy, tmp, ss, dotval, inv, coeff;
+
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8]; ld.param.u64 gz,[args+16];
+ld.param.u32 width,[args+24]; ld.param.f32 eps,[args+32];
+ld.param.u64 gamma,[args+40]; setp.ne.u64 affine,gamma,0;
+mov.u32 row,%ctaid.x; mov.u32 lane,%laneid; mul.lo.u32 base,row,width;
+mad.wide.u32 gx,base,2,gx; mad.wide.u32 gy,base,4,gy; mad.wide.u32 gz,base,4,gz;
+cvt.rn.f32.u32 d,width;
+
+mov.f32 ss,0f00000000; mov.f32 dotval,0f00000000;
+mov.u32 i,lane;
+StatsLoop:
+setp.ge.u32 more,i,width; @more bra StatsDone;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+@affine mad.wide.u32 ptr,i,4,gamma; @affine ld.global.f32 tmp,[ptr];
+@affine mul.f32 dy,dy,tmp;
+fma.rn.f32 ss,x,x,ss; fma.rn.f32 dotval,x,dy,dotval;
+
+add.u32 i,i,32; bra StatsLoop;
+StatsDone:
+mov.u32 maskbit,16;
+ReduceStats:
+shfl.sync.bfly.b32 tmp,ss,maskbit,31,0xffffffff; add.f32 ss,ss,tmp;
+shfl.sync.bfly.b32 tmp,dotval,maskbit,31,0xffffffff; add.f32 dotval,dotval,tmp;
+shr.u32 maskbit,maskbit,1; setp.ne.u32 more,maskbit,0; @more bra ReduceStats;
+div.rn.f32 ss,ss,d; add.f32 ss,ss,eps; rsqrt.approx.f32 inv,ss;
+div.rn.f32 coeff,dotval,d; div.rn.f32 coeff,coeff,ss; neg.f32 coeff,coeff;
+
+mov.u32 i,lane;
+ApplyLoop:
+setp.ge.u32 more,i,width; @more bra ApplyDone;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+@affine mad.wide.u32 ptr,i,4,gamma; @affine ld.global.f32 tmp,[ptr];
+@affine mul.f32 dy,dy,tmp;
+fma.rn.f32 dy,x,coeff,dy; mul.f32 dy,dy,inv;
+mad.wide.u32 ptr,i,4,gz; st.global.f32 [ptr],dy;
+add.u32 i,i,32; bra ApplyLoop;
+ApplyDone:
+ret;
+}
+
+// Slots: *X *dY *dX D eps *gamma *scale *gate *residual
+// One warp per row. Project dY off the constant vector and the normalized input.
+.visible .entry layernorm_adaln_bwd(.param .align 8 .b8 args[72])
+{
+.reg .b64 gx, gy, gz, gamma, ptr, scale, gate, residual;
+.reg .u32 row, width, base, i, lane, maskbit;
+.reg .b16 h;
+.reg .pred more, affine, modulated, gated, skipadd;
+.reg .f32 eps, d, x, dy, tmp, ss, dotval, inv, coeff, mean, sumdy;
+
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8]; ld.param.u64 gz,[args+16];
+ld.param.u32 width,[args+24]; ld.param.f32 eps,[args+32];
+ld.param.u64 gamma,[args+40]; setp.ne.u64 affine,gamma,0;
+ld.param.u64 scale,[args+48]; setp.ne.u64 modulated,scale,0;
+ld.param.u64 gate,[args+56]; setp.ne.u64 gated,gate,0;
+ld.param.u64 residual,[args+64]; setp.ne.u64 skipadd,residual,0;
+mov.u32 row,%ctaid.x; mov.u32 lane,%laneid; mul.lo.u32 base,row,width;
+mad.wide.u32 gx,base,2,gx; mad.wide.u32 gy,base,4,gy; mad.wide.u32 gz,base,4,gz;
+@skipadd mad.wide.u32 residual,base,4,residual;
+cvt.rn.f32.u32 d,width;
+
+mov.f32 mean,0f00000000; mov.u32 i,lane;
+MeanLoop:
+setp.ge.u32 more,i,width; @more bra MeanDone;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+add.f32 mean,mean,x; add.u32 i,i,32; bra MeanLoop;
+MeanDone:
+mov.u32 maskbit,16;
+ReduceMean:
+shfl.sync.bfly.b32 tmp,mean,maskbit,31,0xffffffff; add.f32 mean,mean,tmp;
+shr.u32 maskbit,maskbit,1; setp.ne.u32 more,maskbit,0; @more bra ReduceMean;
+div.rn.f32 mean,mean,d;
+mov.f32 sumdy,0f00000000;
+
+mov.f32 ss,0f00000000; mov.f32 dotval,0f00000000;
+mov.u32 i,lane;
+StatsLoop:
+setp.ge.u32 more,i,width; @more bra StatsDone;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+sub.f32 x,x,mean;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+@affine mad.wide.u32 ptr,i,4,gamma; @affine ld.global.f32 tmp,[ptr];
+@affine mul.f32 dy,dy,tmp;
+@modulated mad.wide.u32 ptr,i,4,scale; @modulated ld.global.f32 tmp,[ptr];
+@modulated add.f32 tmp,tmp,0f3f800000; @modulated mul.f32 dy,dy,tmp;
+@gated mad.wide.u32 ptr,i,4,gate; @gated ld.global.f32 tmp,[ptr];
+@gated mul.f32 dy,dy,tmp;
+fma.rn.f32 ss,x,x,ss; fma.rn.f32 dotval,x,dy,dotval;
+add.f32 sumdy,sumdy,dy;
+
+add.u32 i,i,32; bra StatsLoop;
+StatsDone:
+mov.u32 maskbit,16;
+ReduceStats:
+shfl.sync.bfly.b32 tmp,ss,maskbit,31,0xffffffff; add.f32 ss,ss,tmp;
+shfl.sync.bfly.b32 tmp,dotval,maskbit,31,0xffffffff; add.f32 dotval,dotval,tmp;
+shfl.sync.bfly.b32 tmp,sumdy,maskbit,31,0xffffffff; add.f32 sumdy,sumdy,tmp;
+shr.u32 maskbit,maskbit,1; setp.ne.u32 more,maskbit,0; @more bra ReduceStats;
+div.rn.f32 sumdy,sumdy,d;
+div.rn.f32 ss,ss,d; add.f32 ss,ss,eps; rsqrt.approx.f32 inv,ss;
+div.rn.f32 coeff,dotval,d; div.rn.f32 coeff,coeff,ss; neg.f32 coeff,coeff;
+
+mov.u32 i,lane;
+ApplyLoop:
+setp.ge.u32 more,i,width; @more bra ApplyDone;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+sub.f32 x,x,mean;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+@affine mad.wide.u32 ptr,i,4,gamma; @affine ld.global.f32 tmp,[ptr];
+@affine mul.f32 dy,dy,tmp;
+@modulated mad.wide.u32 ptr,i,4,scale; @modulated ld.global.f32 tmp,[ptr];
+@modulated add.f32 tmp,tmp,0f3f800000; @modulated mul.f32 dy,dy,tmp;
+@gated mad.wide.u32 ptr,i,4,gate; @gated ld.global.f32 tmp,[ptr];
+@gated mul.f32 dy,dy,tmp;
+sub.f32 dy,dy,sumdy;
+fma.rn.f32 dy,x,coeff,dy; mul.f32 dy,dy,inv;
+@skipadd mad.wide.u32 ptr,i,4,residual; @skipadd ld.global.f32 tmp,[ptr];
+@skipadd add.f32 dy,dy,tmp;
+mad.wide.u32 ptr,i,4,gz; st.global.f32 [ptr],dy;
+add.u32 i,i,32; bra ApplyLoop;
+ApplyDone:
+ret;
+}
+
+// Slots: *X *dY *dX count
+.visible .entry gelu_tanh_bwd(.param .align 8 .b8 args[32])
+{
+.reg .u32 i, blockid, tidx, n;
+.reg .b64 gx, gy, ptr;
+.reg .pred tail;
+.reg .b64 gz;
+.reg .b16 h;
+.reg .f32 x, dy, a, b, slope;
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8];
+ld.param.u64 gz,[args+16];
+ld.param.u32 n,[args+24];
+mov.u32 blockid,%ctaid.x; mov.u32 tidx,%tid.x; mad.lo.u32 i,blockid,256,tidx;
+setp.ge.u32 tail,i,n; @tail ret;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+// z = sqrt(2/pi) x (1 + 0.044715 x^2), b = x z'
+mul.f32 a,x,x;
+fma.rn.f32 b,a,0f3e095d4f,0f3f800000;
+fma.rn.f32 a,a,0f3d372713,0f3f800000;
+mul.f32 x,x,0f3f4c422a; mul.f32 a,a,x; mul.f32 b,b,x;
+tanh.approx.f32 a,a;
+neg.f32 slope,a; fma.rn.f32 slope,slope,a,0f3f800000;
+add.f32 a,a,0f3f800000; fma.rn.f32 slope,b,slope,a;
+mul.f32 slope,slope,0f3f000000;
+mul.f32 dy,dy,slope; mad.wide.u32 ptr,i,4,gz; st.global.f32 [ptr],dy;
+ret;
+}
+
+// Slots: *X *dY *dX count
+.visible .entry silu_bwd(.param .align 8 .b8 args[32])
+{
+.reg .u32 i, blockid, tidx, n;
+.reg .b64 gx, gy, ptr;
+.reg .pred tail;
+.reg .b64 gz;
+.reg .b16 h;
+.reg .f32 x, dy, a, b, slope;
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8];
+ld.param.u64 gz,[args+16];
+ld.param.u32 n,[args+24];
+mov.u32 blockid,%ctaid.x; mov.u32 tidx,%tid.x; mad.lo.u32 i,blockid,256,tidx;
+setp.ge.u32 tail,i,n; @tail ret;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 dy,[ptr];
+mul.f32 a,x,0fbfb8aa3b; ex2.approx.f32 a,a;
+add.f32 a,a,0f3f800000; rcp.approx.f32 a,a;
+sub.f32 b,0f3f800000,a; fma.rn.f32 b,b,x,0f3f800000;
+mul.f32 slope,b,a;
+mul.f32 dy,dy,slope; mad.wide.u32 ptr,i,4,gz; st.global.f32 [ptr],dy;
+ret;
+}
+
+// Slots: *dY *dX *cos64 *sin64 pairs H halfD
+.visible .entry rope_3d_bwd(.param .align 8 .b8 args[56])
+{
+.reg .u32 i, blockid, tidx, n;
+.reg .b64 gx, gy, ptr;
+.reg .pred tail;
+.reg .u32 heads, halfd, j, k;
+.reg .b64 cosbuf, sinbuf;
+.reg .f64 c, s, a, b, u, v;
+.reg .f32 re, im;
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8];
+ld.param.u64 cosbuf,[args+16]; ld.param.u64 sinbuf,[args+24];
+ld.param.u32 heads,[args+40]; ld.param.u32 halfd,[args+48];
+ld.param.u32 n,[args+32];
+mov.u32 blockid,%ctaid.x; mov.u32 tidx,%tid.x; mad.lo.u32 i,blockid,256,tidx;
+setp.ge.u32 tail,i,n; @tail ret;
+div.u32 j,i,halfd; div.u32 j,j,heads; rem.u32 k,i,halfd; mad.lo.u32 j,j,halfd,k;
+mad.wide.u32 ptr,j,8,cosbuf; ld.global.f64 c,[ptr];
+mad.wide.u32 ptr,j,8,sinbuf; ld.global.f64 s,[ptr];
+mad.wide.u32 ptr,i,8,gx; ld.global.v2.f32 {re,im},[ptr];
+cvt.f64.f32 a,re; cvt.f64.f32 b,im;
+mul.f64 u,a,c; fma.rn.f64 u,b,s,u;
+mul.f64 v,b,c; neg.f64 s,s; fma.rn.f64 v,a,s,v;
+cvt.rn.f32.f64 re,u; cvt.rn.f32.f64 im,v;
+mad.wide.u32 ptr,i,8,gy; st.global.v2.f32 [ptr],{re,im};
+ret;
+}
+
+// Slots: *dY *dX count F H W
+.visible .entry unpatchify_head_bwd(.param .align 8 .b8 args[48])
+{
+.reg .u32 i, blockid, tidx, n;
+.reg .b64 gx, gy, ptr;
+.reg .pred tail;
+.reg .u32 frames, height, width, j, k, col, channel, bitval;
+.reg .f32 dy;
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8];
+ld.param.u32 frames,[args+24]; ld.param.u32 height,[args+32]; ld.param.u32 width,[args+40];
+ld.param.u32 n,[args+16];
+mov.u32 blockid,%ctaid.x; mov.u32 tidx,%tid.x; mad.lo.u32 i,blockid,256,tidx;
+setp.ge.u32 tail,i,n; @tail ret;
+// Gather [C,F,H,W] into [F,H/2,W/2,2,2,C].
+and.b32 channel,i,15; shr.u32 j,i,6;
+shr.u32 k,width,1; rem.u32 col,j,k; div.u32 j,j,k;
+shr.u32 bitval,i,4; and.b32 bitval,bitval,1; mad.lo.u32 col,col,2,bitval;
+shr.u32 bitval,i,5; and.b32 bitval,bitval,1; mad.lo.u32 j,j,2,bitval;
+mul.lo.u32 k,frames,height; mad.lo.u32 j,channel,k,j; mad.lo.u32 j,j,width,col;
+mad.wide.u32 ptr,j,4,gx; ld.global.f32 dy,[ptr];
+mad.wide.u32 ptr,i,4,gy; st.global.f32 [ptr],dy;
+ret;
+}
+
+// Slots: *X0 *noise *pred *Xt *grad *loss count t (zero loss before launch)
+.visible .entry flow_matching_loss_bwd(.param .align 8 .b8 args[64])
+{
+.reg .u32 i, blockid, tidx, n;
+.reg .b64 gx, gy, ptr;
+.reg .pred tail;
+.reg .b64 predptr, xt, grad, loss;
+.reg .b16 h;
+.reg .f32 t, x, velocity, y, err, weight, sumval, tmp;
+.reg .u32 maskbit, lane;
+.reg .pred more, no_pred;
+ld.param.u64 gx,[args]; ld.param.u64 gy,[args+8];
+ld.param.u64 predptr,[args+16]; ld.param.u64 xt,[args+24];
+ld.param.u64 grad,[args+32]; ld.param.u64 loss,[args+40];
+ld.param.f32 t,[args+56];
+ld.param.u32 n,[args+48];
+mov.u32 blockid,%ctaid.x; mov.u32 tidx,%tid.x; mad.lo.u32 i,blockid,256,tidx;
+setp.ge.u32 tail,i,n;
+mov.f32 sumval,0f00000000;
+@tail bra Finish;
+mad.wide.u32 ptr,i,2,gx; ld.global.b16 h,[ptr]; cvt.f32.f16 x,h;
+mad.wide.u32 ptr,i,4,gy; ld.global.f32 velocity,[ptr]; sub.f32 velocity,velocity,x;
+fma.rn.f32 y,t,velocity,x;
+mad.wide.u32 ptr,i,4,xt; st.global.f32 [ptr],y;
+Finish:
+setp.eq.u64 no_pred,predptr,0; @no_pred ret;
+@tail bra Reduce;
+mad.wide.u32 ptr,i,4,predptr; ld.global.f32 err,[ptr]; sub.f32 err,err,velocity;
+cvt.rn.f32.u32 weight,n; rcp.rn.f32 weight,weight;
+mul.f32 sumval,err,err; mul.f32 sumval,sumval,weight;
+add.f32 err,err,err; mul.f32 err,err,weight;
+mad.wide.u32 ptr,i,4,grad; st.global.f32 [ptr],err;
+Reduce:
+mov.u32 maskbit,16;
+SumWarp:
+shfl.sync.bfly.b32 tmp,sumval,maskbit,31,0xffffffff; add.f32 sumval,sumval,tmp;
+shr.u32 maskbit,maskbit,1; setp.ne.u32 more,maskbit,0; @more bra SumWarp;
+mov.u32 lane,%laneid; setp.eq.u32 more,lane,0;
+@more red.global.add.f32 [loss],sumval;
+ret;
+}
