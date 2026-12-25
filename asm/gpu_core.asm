@@ -24,7 +24,7 @@ default rel
 ; floating tensors default to half. All dimensions must be positive.
 %assign nf 0
 %assign nm 0
-%macro module 1
+%macro module 1-2 0
 section .rodata
 %defstr %%base %1
 %strcat %%path "build/" %%base ".ptz"
@@ -32,13 +32,15 @@ ptx_%1: incbin %%path
 db 0
 %assign nm nm+1
 %xdefine image%[nm] ptx_%1
+%assign replace_module%[nm] %2
 %endmacro
-%macro kernel 2
+%macro kernel 2-3 0
 section .rodata
 %defstr %%symbol %1
 str_%1: db %%symbol,0
 %xdefine func%[nf] str_%1
 %assign owner%[nf] nm-1
+%assign has_sass%[nf] %3
 section .text
 %ifidni %1,gemm_nt
 aligned_nt:
@@ -65,12 +67,12 @@ wan_gpu_%1:
     jmp launch
 %assign nf nf+1
 %endmacro
-module gemm_fp16
-kernel gemm_fp16,128
-kernel gemm_nt,256
+module gemm_fp16,1
+kernel gemm_fp16,128,1
+kernel gemm_nt,256,1
 module gemm_w8a8
 kernel quant_act_per_row_s8,256
-kernel gemm_w8a8_nt,128
+kernel gemm_w8a8_nt,128,1
 module norms_rope
 kernel layernorm_adaln_fwd,32
 kernel wan_rmsnorm_fwd,32
@@ -83,8 +85,8 @@ kernel f32_to_f16,256
 kernel add_gated_residual,256
 kernel add_residual,256
 kernel modulate_add,256
-module flash_attn_fwd
-kernel flash_attn_fwd,128
+module flash_attn_fwd,1
+kernel flash_attn_fwd,128,1
 module sage_attn_fwd
 kernel smooth_k,256
 kernel sage_quant,256
@@ -136,10 +138,32 @@ module gemm_mxfp4_sm120
 kernel quant_act_mxfp4,32
 kernel gemm_mxfp4_nt,32
 
+section .rodata
+sass_active: db "sm86_sass=active",10,0
+sass_fallback: db "sm86_sass=ptx_fallback",10,0
+%ifdef WIN64
+ptx_env: db "WAN_GPU_PTX",0
+%else
+environ_path: db "/proc/self/environ",0
+ptx_env: db "WAN_GPU_PTX=1",0
+%endif
+align 16
+%ifdef GPU_EXE
+packed_sm86: incbin "build/sm86_kernels.ptz"
 section .bss
-alignb 8
+alignb 16
+sm86_image: resb 1048576
+%else
+sm86_image: incbin "build/sm86_kernels.cubin"
+%endif
+
+section .bss
+alignb 16
 ptx_source: resb 1048576
 modules: resq nm
+sm86_sass_module: resq 1 ; extra slot in the unload walk
+force_ptx: resd 1
+alignb 8
 functions: resq nf
 section .text
 launch:
@@ -170,8 +194,7 @@ wan_gpu_last_jit_info:
     lea rax, [info_log]
     ret
 
-unpack_ptx:
-    push rdi
+unpack_image:
     lea rdi,[ptx_source]
 .unpack:
     lodsb
@@ -193,6 +216,11 @@ unpack_ptx:
     jmp .unpack
 .ready:
     stosb
+    ret
+
+unpack_ptx:
+    push rdi
+    call unpack_image
     pop rdi
     lea rsi,[ptx_source]
     mov rdx, rbx
@@ -255,6 +283,81 @@ wan_gpu_load_mxfp4:
     mov eax,ebx
     jmp .out
 
+; Applies on the next initialization. The environment also forces PTX.
+global wan_gpu_set_force_ptx:function
+wan_gpu_set_force_ptx:
+    mov [force_ptx],edi
+    ret
+
+ptx_requested:
+%ifdef WIN64
+    sub rsp,8
+    lea rcx,[ptx_env]
+    mov rdx,rsp
+    mov r8d,2
+    win GetEnvironmentVariableA
+    cmp eax,1
+    jne .no
+    cmp byte [rsp],'1'
+    sete al
+    add rsp,8
+    ret
+.no:
+    add rsp,8
+    xor eax,eax
+    ret
+%else
+    lea rdi,[environ_path]
+    xor esi,esi
+.open:
+    mov eax,2                   ; open read-only
+    syscall
+    cmp rax,-4
+    je .open
+    test eax,eax
+    js .no
+    mov edi,eax
+    lea r8,[ptx_env]
+    xor r9d,r9d                 ; matched prefix, -1 skips to next NUL
+.read:
+    lea rsi,[ptx_source]
+    mov edx,4096
+    xor eax,eax
+    syscall
+    cmp rax,-4
+    je .read
+    test eax,eax
+    jle .close
+    lea rdx,[rsi+rax]
+.byte:
+    lodsb
+    test r9d,r9d
+    js .skip
+    cmp al,[r8+r9]
+    jne .skip
+    inc r9d
+    test al,al
+    jz .close
+    jmp .next
+.skip:
+    neg al
+    sbb r9d,r9d
+.next:
+    cmp rsi,rdx
+    jb .byte
+    jmp .read
+.close:
+    mov eax,3
+    syscall
+    xor eax,eax
+    cmp r9d,14                 ; includes terminating NUL
+    sete al
+    ret
+.no:
+    xor eax,eax
+    ret
+%endif
+
 global wan_gpu_init:function
 wan_gpu_init:
     push rbx
@@ -315,8 +418,55 @@ wan_gpu_init:
     test eax, eax
     jnz .fail
     lea rbx, [info_log]
+    cmp dword [sm_version],86
+    jne .ptx
+    cmp dword [force_ptx],0
+    jne .ptx
+    call ptx_requested
+    test eax,eax
+    jnz .ptx
+%ifdef GPU_EXE
+    lea rsi,[packed_sm86]
+    call unpack_image
+    ; Scatter the sixteen byte planes back into the original ELF image.
+    lea rsi,[ptx_source]
+    sub rdi,rsi
+    dec edi
+    shr edi,4
+    lea r8,[sm86_image]
+    mov edx,16
+.plane:
+    mov rcx,rdi
+    mov r9,r8
+.scatter:
+    lodsb
+    mov [r9],al
+    add r9,16
+    loop .scatter
+    inc r8
+    dec edx
+    jnz .plane
+%endif
+    lea rdi,[sm86_sass_module]
+    lea rsi,[sm86_image]
+    xor edx,edx
+    xor ecx,ecx
+    xor r8d,r8d
+    call cuModuleLoadDataEx wrt ..plt
+    test eax,eax
+    jnz .fail
+    lea rsi,[sass_active]
+    jmp .status
+.ptx:
+    lea rsi,[sass_fallback]
+.status:
+    call append_attributes.string
 %assign i 1
 %rep eager_modules
+%if replace_module%[i]
+    cmp qword [sm86_sass_module],0
+    jne .loaded%[i]
+%endif
     lea rdi, [modules+(i-1)*8]
     lea rsi, [image%[i]]
     call unpack_ptx
@@ -326,12 +476,17 @@ wan_gpu_init:
     mov ecx, 16384
     repne scasb
     lea rbx, [rdi-1]
+.loaded%[i]:
 %assign i i+1
 %endrep
 %assign i 0
 %rep eager_functions
     lea rdi, [functions+i*8]
     mov rsi, [modules+owner%[i]*8]
+%if has_sass%[i]
+    cmp qword [sm86_sass_module],0
+    cmovne rsi,[sm86_sass_module]
+%endif
     lea rdx, [func%[i]]
     call cuModuleGetFunction wrt ..plt
     test eax, eax
@@ -418,7 +573,7 @@ wan_gpu_shutdown:
     mov ecx, nf
     rep stosq
 %assign i 0
-%rep nm
+%rep nm+1
     xor edi, edi
     xchg rdi, [modules+8*i]
     test rdi, rdi

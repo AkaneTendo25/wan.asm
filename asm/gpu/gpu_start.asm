@@ -29,7 +29,7 @@ default rel
 section .rodata
 gpu_options: db "--weights",0,"--taehv",0,"--prompt",0,"--noise",0,"--seed",0,"--dump-latent",0,"--out",0,"--threads",0,"--trace",0,"--one-step",0,"--frames",0,"--height",0,"--width",0,"--steps",0,"--shift",0,"--timesteps",0,"--dmd",0,"--vae",0,"--t5",0,"--prompt-text",0,"--dump-prompt",0,"--gpu-info",0,"--cfg",0,"--neg-prompt",0,"--neg-prompt-file",0,"--magcache",0,"--sage-attn",0,"--w8a8",0,"--lora",0,"--lora-scale",0,"--live-preview",0,"--decode-only",0,"--dump-rgb",0,0
 train_options: db "--train",0,"--train-data",0,"--train-steps",0,"--lora-rank",0,"--lora-alpha",0,"--lr",0,"--weight-decay",0,"--grad-clip",0,"--save-lora",0,"--preview-after",0,"--dump-grads",0,"--fixed-sample",0,"--replay-flow",0,"--replay-block",0,"--pack-wds",0,"--input-dir",0,"--vae-enc",0,"--prompt-dim",0,"--prompt-length",0,"--mxfp4",0,"--train-shuffle",0,"--save-every",0,"--warmup",0,0
-ui_options: db "--ui",0,"--music",0,"--autostart",0,"--ui-record",0,0
+ui_options: db "--ui",0,"--music",0,"--autostart",0,"--ui-record",0,"--ptx",0,0
 mx_error: db "mxfp4 requires sm_120+ (Blackwell), detected sm_"
 mx_error_len equ $-mx_error
 mx_combo: db "mxfp4 is incompatible with --train, --w8a8, --lora and INT8 weights",10
@@ -100,6 +100,7 @@ arg_ui: resq 1
 arg_music: resq 1
 arg_autostart: resq 1
 arg_ui_record: resq 1
+arg_ptx: resq 1
 latent: resq 1
 prompt: resq 2
 sixdim: resd 1
@@ -236,6 +237,8 @@ _start:
  jnz .match
  add r12,8
  mov eax,1
+ cmp ebx,60
+ je .set
  cmp ebx,56
  je .set
  cmp ebx,58
@@ -284,11 +287,13 @@ _start:
  jne .more
  lea rsi,[ui_options]
 .more:
- cmp ebx,60
+ cmp ebx,61
  jb .try
  jmp fatal
 
 .run:
+ mov eax,[arg_ptx]
+ mov [force_ptx],eax
 %ifdef WIN64
  cmp qword [arg_ui],0
  jne win32_ui_main
@@ -307,6 +312,12 @@ gpu_pipeline_run:
  mov edx,1
  mov edi,1
  call write_all
+ address rsi,sass_fallback
+ cmp qword [sm86_sass_module],0
+ je .print_mode
+ address rsi,sass_active
+.print_mode:
+ call print
  jmp .end
 .model:
  cmp qword [arg_pack],0

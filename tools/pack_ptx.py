@@ -1,4 +1,5 @@
 """Encode PTX as literal runs and overlapping 16-bit backreferences."""
+from collections import deque
 import sys
 from pathlib import Path
 
@@ -18,9 +19,21 @@ def encode(data):
 
     while i < len(data):
         key = data[i:i+4]
-        j = last.get(key, -65536)
-        last[key] = i
-        if i-j > 65535 or len(key) < 4:
+        # Repeated instructions often share a longer suffix with an older match.
+        candidates = last.setdefault(key, deque(maxlen=32))
+        n = 0
+        for pos in reversed(candidates):
+            if i-pos > 65535 or len(key) < 4:
+                break
+            length = 4
+            while length < 131 and i+length < len(data) and data[pos+length] == data[i+length]:
+                length += 1
+            if length > n:
+                n, j = length, pos
+                if n == 131:
+                    break
+        candidates.append(i)
+        if not n:
             i += 1
             continue
         flush()
@@ -37,5 +50,12 @@ def encode(data):
 
 
 if __name__ == "__main__":
-    Path(sys.argv[2]).write_bytes(encode(Path(sys.argv[1]).read_bytes()))
+    source = Path(sys.argv[1])
+    data = source.read_bytes()
+    if source.suffix == ".cubin":
+        # Group like bytes of 16-byte instructions for the executable decoder.
+        if len(data) % 16:
+            raise ValueError("Expected a 16-byte aligned cubin")
+        data = b"".join(data[i::16] for i in range(16))
+    Path(sys.argv[2]).write_bytes(encode(data))
 

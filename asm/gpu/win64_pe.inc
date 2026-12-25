@@ -167,7 +167,7 @@ iat_end:
  %rotate 1
 %endrep
 %endmacro
-kernel_imports ExitProcess,GetCommandLineA,GetStdHandle,LoadLibraryA, \
+kernel_imports ExitProcess,GetCommandLineA,GetEnvironmentVariableA,GetStdHandle,LoadLibraryA, \
                GetProcAddress,GetLastError,VirtualAlloc,VirtualFree, \
                CreateFileA,GetFileSizeEx,CreateFileMappingA,MapViewOfFile, \
                UnmapViewOfFile,WriteFile,CloseHandle,DeleteFileA,SetFilePointerEx, \
