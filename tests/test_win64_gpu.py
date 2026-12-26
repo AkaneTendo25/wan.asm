@@ -30,7 +30,7 @@ EULER = ["--steps", "4", "--shift", "1.0"]
 
 def test_pe():
     data = EXE.read_bytes()
-    assert data[:2] == b"MZ" and len(data) < 307200
+    assert data[:2] == b"MZ" and len(data) < 360448
 
     def unpack(fmt, offset):
         return struct.unpack_from("<" + fmt, data, offset)

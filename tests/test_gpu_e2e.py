@@ -26,7 +26,7 @@ def run_gpu(directory, *args):
 
 
 def test_gpu_elf():
-    assert BIN.stat().st_size < 250000
+    assert BIN.stat().st_size < 327680
     dynamic = sp.check_output(["readelf", "-Wd", BIN], text=True)
     assert "TEXTREL" not in dynamic
     assert re.findall(r"\(NEEDED\).*?\[(.*?)\]", dynamic) == ["libcuda.so.1"]

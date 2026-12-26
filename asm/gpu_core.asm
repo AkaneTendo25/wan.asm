@@ -24,7 +24,7 @@ default rel
 ; floating tensors default to half. All dimensions must be positive.
 %assign nf 0
 %assign nm 0
-%macro module 1-2 0
+%macro module 1-3 0,0
 section .rodata
 %defstr %%base %1
 %strcat %%path "build/" %%base ".ptz"
@@ -32,15 +32,17 @@ ptx_%1: incbin %%path
 db 0
 %assign nm nm+1
 %xdefine image%[nm] ptx_%1
-%assign replace_module%[nm] %2
+%assign replace_sm86%[nm] %2
+%assign replace_sm120%[nm] %3
 %endmacro
-%macro kernel 2-3 0
+%macro kernel 2-4 0,0
 section .rodata
 %defstr %%symbol %1
 str_%1: db %%symbol,0
 %xdefine func%[nf] str_%1
 %assign owner%[nf] nm-1
-%assign has_sass%[nf] %3
+%assign has_sm86%[nf] %3
+%assign has_sm120%[nf] %4
 section .text
 %ifidni %1,gemm_nt
 aligned_nt:
@@ -62,55 +64,71 @@ wan_gpu_%1:
     jz aligned_nt
 .general:
 %endif
+%ifidni %1,gemm_mxfp4_nt
+    mov r8d, %2
+    cmp qword [sm120_sass_module], 0
+    je .mx_launch
+    mov esi, [rdi+32]
+    add esi, 127
+    shr esi, 7
+    mov edx, [rdi+24]
+    add edx, 127
+    shr edx, 7
+    mov r8d, 128
+.mx_launch:
+    mov rax, [functions+nf*8]
+    jmp launch
+%else
     mov rax, [functions+nf*8]
     mov r8d, %2
     jmp launch
+%endif
 %assign nf nf+1
 %endmacro
-module gemm_fp16,1
-kernel gemm_fp16,128,1
-kernel gemm_nt,256,1
-module gemm_w8a8
-kernel quant_act_per_row_s8,256
-kernel gemm_w8a8_nt,128,1
-module norms_rope
-kernel layernorm_adaln_fwd,32
-kernel wan_rmsnorm_fwd,32
-kernel rope_3d_fwd,256
-kernel sinusoidal_1d,256
-kernel patchify_conv3d,256
-kernel unpatchify_head,256
-kernel f16_to_f32,256
-kernel f32_to_f16,256
-kernel add_gated_residual,256
-kernel add_residual,256
-kernel modulate_add,256
-module flash_attn_fwd,1
-kernel flash_attn_fwd,128,1
-module sage_attn_fwd
-kernel smooth_k,256
-kernel sage_quant,256
-kernel sage_attn_fwd,128
-module sampling
-kernel cast_weights,256
-kernel unpack_weights,256
-kernel denoise,256
-kernel delta_cache,256
-kernel silu_half,256
-module implicit
-kernel implicit,256
+module gemm_fp16,1,1
+kernel gemm_fp16,128,1,1
+kernel gemm_nt,256,1,1
+module gemm_w8a8,0,1
+kernel quant_act_per_row_s8,256,0,1
+kernel gemm_w8a8_nt,128,1,1
+module norms_rope,0,1
+kernel layernorm_adaln_fwd,32,0,1
+kernel wan_rmsnorm_fwd,32,0,1
+kernel rope_3d_fwd,256,0,1
+kernel sinusoidal_1d,256,0,1
+kernel patchify_conv3d,256,0,1
+kernel unpatchify_head,256,0,1
+kernel f16_to_f32,256,0,1
+kernel f32_to_f16,256,0,1
+kernel add_gated_residual,256,0,1
+kernel add_residual,256,0,1
+kernel modulate_add,256,0,1
+module flash_attn_fwd,1,1
+kernel flash_attn_fwd,128,1,1
+module sage_attn_fwd,0,1
+kernel smooth_k,256,0,1
+kernel sage_quant,256,0,1
+kernel sage_attn_fwd,128,0,1
+module sampling,0,1
+kernel cast_weights,256,0,1
+kernel unpack_weights,256,0,1
+kernel denoise,256,0,1
+kernel delta_cache,256,0,1
+kernel silu_half,256,0,1
+module implicit,0,1
+kernel implicit,256,0,1
 %define GPU_IMPLICIT 1
-module lora
-kernel lora_pack,256
-module vae_conv3d
-kernel vae_latent,256
-kernel vae_gather,256
-kernel vae_post,256
-kernel vae_norm,256
-kernel vae_softmax,256
-kernel vae_rgb,256
-kernel vae_clamp_rgb_y4m,256
-kernel vae_encode,256
+module lora,0,1
+kernel lora_pack,256,0,1
+module vae_conv3d,0,1
+kernel vae_latent,256,0,1
+kernel vae_gather,256,0,1
+kernel vae_post,256,0,1
+kernel vae_norm,256,0,1
+kernel vae_softmax,256,0,1
+kernel vae_rgb,256,0,1
+kernel vae_clamp_rgb_y4m,256,0,1
+kernel vae_encode,256,0,1
 module adamw_lora
 kernel lora_hot_merge_fp16,128
 kernel grad_l2_norm_reduce,256
@@ -135,12 +153,14 @@ kernel flash_dkv,128
 %assign eager_modules nm
 %assign eager_functions nf
 module gemm_mxfp4_sm120
-kernel quant_act_mxfp4,32
-kernel gemm_mxfp4_nt,32
+kernel quant_act_mxfp4,32,0,1
+kernel gemm_mxfp4_nt,32,0,1
 
 section .rodata
 sass_active: db "sm86_sass=active",10,0
 sass_fallback: db "sm86_sass=ptx_fallback",10,0
+sass120_active: db "sm120_sass=active",10,0
+sass120_fallback: db "sm120_sass=ptx_fallback",10,0
 %ifdef WIN64
 ptx_env: db "WAN_GPU_PTX",0
 %else
@@ -150,18 +170,22 @@ ptx_env: db "WAN_GPU_PTX=1",0
 align 16
 %ifdef GPU_EXE
 packed_sm86: incbin "build/sm86_kernels.ptz"
+packed_sm120: incbin "build/sm120_kernels.ptz"
 section .bss
 alignb 16
-sm86_image: resb 1048576
+sass_image: resb 1048576
 %else
 sm86_image: incbin "build/sm86_kernels.cubin"
+align 16
+sm120_image: incbin "build/sm120_kernels.cubin"
 %endif
 
 section .bss
 alignb 16
 ptx_source: resb 1048576
 modules: resq nm
-sm86_sass_module: resq 1 ; extra slot in the unload walk
+sm86_sass_module: resq 1 ; extra slots in the unload walk
+sm120_sass_module: resq 1
 force_ptx: resd 1
 alignb 8
 functions: resq nf
@@ -236,9 +260,11 @@ wan_gpu_load_mxfp4:
     cmp dword [sm_version],120
     jb .unsupported
     xor eax,eax
-    cmp qword [modules+8*eager_modules],0
+    cmp qword [functions+8*eager_functions],0
     jne .done
     push rbx
+    cmp qword [sm120_sass_module],0
+    jne .load_sass
     lea rbx,[info_log]
 .scan:
     cmp byte [rbx],0
@@ -268,6 +294,29 @@ wan_gpu_load_mxfp4:
     add rsp,16
     pop rbx
 .done:
+    ret
+.load_sass:
+%assign i eager_functions
+%rep nf-eager_functions
+    lea rdi,[functions+i*8]
+    mov rsi,[sm120_sass_module]
+    lea rdx,[func%[i]]
+    call cuModuleGetFunction wrt ..plt
+    test eax,eax
+    jnz .fail_sass
+%assign i i+1
+%endrep
+    pop rbx
+    xor eax,eax
+    ret
+.fail_sass:
+    mov ebx,eax
+    lea rdi,[functions+8*eager_functions]
+    mov ecx,nf-eager_functions
+    xor eax,eax
+    rep stosq
+    mov eax,ebx
+    pop rbx
     ret
 .unsupported:
     mov eax,-2
@@ -358,6 +407,30 @@ ptx_requested:
     ret
 %endif
 
+%ifdef GPU_EXE
+unpack_cubin_ptz:
+    call unpack_image
+    ; Scatter the sixteen byte planes back into the original ELF image.
+    lea rsi,[ptx_source]
+    sub rdi,rsi
+    dec edi
+    shr edi,4
+    lea r8,[sass_image]
+    mov edx,16
+.plane:
+    mov rcx,rdi
+    mov r9,r8
+.scatter:
+    lodsb
+    mov [r9],al
+    add r9,16
+    loop .scatter
+    inc r8
+    dec edx
+    jnz .plane
+    ret
+%endif
+
 global wan_gpu_init:function
 wan_gpu_init:
     push rbx
@@ -418,37 +491,25 @@ wan_gpu_init:
     test eax, eax
     jnz .fail
     lea rbx, [info_log]
-    cmp dword [sm_version],86
-    jne .ptx
     cmp dword [force_ptx],0
     jne .ptx
     call ptx_requested
     test eax,eax
     jnz .ptx
+    cmp dword [sm_version],86
+    je .load_sm86
+    cmp dword [sm_version],120
+    je .load_sm120
+    jmp .ptx
+.load_sm86:
 %ifdef GPU_EXE
     lea rsi,[packed_sm86]
-    call unpack_image
-    ; Scatter the sixteen byte planes back into the original ELF image.
-    lea rsi,[ptx_source]
-    sub rdi,rsi
-    dec edi
-    shr edi,4
-    lea r8,[sm86_image]
-    mov edx,16
-.plane:
-    mov rcx,rdi
-    mov r9,r8
-.scatter:
-    lodsb
-    mov [r9],al
-    add r9,16
-    loop .scatter
-    inc r8
-    dec edx
-    jnz .plane
+    call unpack_cubin_ptz
+    lea rsi,[sass_image]
+%else
+    lea rsi,[sm86_image]
 %endif
     lea rdi,[sm86_sass_module]
-    lea rsi,[sm86_image]
     xor edx,edx
     xor ecx,ecx
     xor r8d,r8d
@@ -457,14 +518,38 @@ wan_gpu_init:
     jnz .fail
     lea rsi,[sass_active]
     jmp .status
+.load_sm120:
+%ifdef GPU_EXE
+    lea rsi,[packed_sm120]
+    call unpack_cubin_ptz
+    lea rsi,[sass_image]
+%else
+    lea rsi,[sm120_image]
+%endif
+    lea rdi,[sm120_sass_module]
+    xor edx,edx
+    xor ecx,ecx
+    xor r8d,r8d
+    call cuModuleLoadDataEx wrt ..plt
+    test eax,eax
+    jnz .fail
+    lea rsi,[sass120_active]
+    jmp .status
 .ptx:
+    lea rsi,[sass120_fallback]
+    cmp dword [sm_version],120
+    je .status
     lea rsi,[sass_fallback]
 .status:
     call append_attributes.string
 %assign i 1
 %rep eager_modules
-%if replace_module%[i]
+%if replace_sm86%[i]
     cmp qword [sm86_sass_module],0
+    jne .loaded%[i]
+%endif
+%if replace_sm120%[i]
+    cmp qword [sm120_sass_module],0
     jne .loaded%[i]
 %endif
     lea rdi, [modules+(i-1)*8]
@@ -483,9 +568,13 @@ wan_gpu_init:
 %rep eager_functions
     lea rdi, [functions+i*8]
     mov rsi, [modules+owner%[i]*8]
-%if has_sass%[i]
+%if has_sm86%[i]
     cmp qword [sm86_sass_module],0
     cmovne rsi,[sm86_sass_module]
+%endif
+%if has_sm120%[i]
+    cmp qword [sm120_sass_module],0
+    cmovne rsi,[sm120_sass_module]
 %endif
     lea rdx, [func%[i]]
     call cuModuleGetFunction wrt ..plt
@@ -573,7 +662,7 @@ wan_gpu_shutdown:
     mov ecx, nf
     rep stosq
 %assign i 0
-%rep nm+1
+%rep nm+2
     xor edi, edi
     xchg rdi, [modules+8*i]
     test rdi, rdi

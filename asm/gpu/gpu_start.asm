@@ -312,10 +312,16 @@ gpu_pipeline_run:
  mov edx,1
  mov edi,1
  call write_all
- address rsi,sass_fallback
- cmp qword [sm86_sass_module],0
- je .print_mode
+ address rsi,sass120_active
+ cmp qword [sm120_sass_module],0
+ jne .print_mode
  address rsi,sass_active
+ cmp qword [sm86_sass_module],0
+ jne .print_mode
+ address rsi,sass120_fallback
+ cmp dword [sm_version],120
+ je .print_mode
+ address rsi,sass_fallback
 .print_mode:
  call print
  jmp .end

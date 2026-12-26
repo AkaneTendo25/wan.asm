@@ -1,9 +1,9 @@
 CORE_SOURCES = $(wildcard asm/kernels/*.asm asm/models/*.asm asm/sys/*.asm asm/sys/*.inc)
 UEFI_COMMON_SOURCES = $(CORE_SOURCES) asm/ui_draw.inc examples/hypernova.mod \
     $(filter-out asm/uefi/uefi_gp104_probe.asm,$(wildcard asm/uefi/*.asm)) asm/uefi/uefi_pe.inc
-GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc asm/gpu/sm86_kernels.asm asm/gpu/sass_sm86.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
+GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sass_sm61.inc asm/gpu/sm86_kernels.asm asm/gpu/sass_sm86.inc asm/gpu/sm120_kernels.asm asm/gpu/sass_sm120.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
 
-all: build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/sm61_kernels.cubin build/sm86_kernels.cubin
+all: build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/sm61_kernels.cubin build/sm86_kernels.cubin build/sm120_kernels.cubin
 build/core.o: asm/core.asm $(CORE_SOURCES)
 	mkdir -p build
 	nasm -f elf64 -Iasm/ -Werror $< -o $@
@@ -25,15 +25,15 @@ build/BOOTX64_GP104.EFI: asm/uefi/uefi_gp104_probe.asm asm/uefi/gp104_pascal.inc
 
 .PHONY: all clean
 clean:
-	rm -f build/core.o build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/gpu_core.o build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/gpu_start.o build/*.ptz build/sm61_kernels.bin build/sm61_kernels.map build/sm61_kernels.cubin build/sm86_kernels.bin build/sm86_kernels.map build/sm86_kernels.cubin
+	rm -f build/core.o build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/gpu_core.o build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/gpu_start.o build/*.ptz build/sm61_kernels.bin build/sm61_kernels.map build/sm61_kernels.cubin build/sm86_kernels.bin build/sm86_kernels.map build/sm86_kernels.cubin build/sm120_kernels.bin build/sm120_kernels.map build/sm120_kernels.cubin
 
 GPU_LIBS = $(if $(wildcard /usr/lib/wsl/lib),-L/usr/lib/wsl/lib -rpath /usr/lib/wsl/lib) --no-as-needed -lcuda
 GPU_PTX = $(patsubst asm/gpu/ptx/%.ptx,build/%.ptz,$(wildcard asm/gpu/ptx/*.ptx))
 build/%.ptz: asm/gpu/ptx/%.ptx tools/pack_ptx.py
 	mkdir -p build
 	python3 tools/pack_ptx.py $< $@
-build/gpu_core.o build/gpu_start.o: asm/gpu_core.asm $(GPU_HOST_SOURCES) $(GPU_PTX) build/sm86_kernels.cubin
-build/gpu_start.o: build/sm86_kernels.ptz
+build/gpu_core.o build/gpu_start.o: asm/gpu_core.asm $(GPU_HOST_SOURCES) $(GPU_PTX) build/sm86_kernels.cubin build/sm120_kernels.cubin
+build/gpu_start.o: build/sm86_kernels.ptz build/sm120_kernels.ptz
 build/gpu_start.o: $(CORE_SOURCES)
 	mkdir -p build
 	nasm -f elf64 -Iasm/ -Werror -DGPU_EXE asm/gpu_core.asm -o $@
@@ -45,7 +45,7 @@ build/gpu_core.o: asm/gpu_core.asm
 build/libwan_gpu.so: build/gpu_core.o
 	ld -shared -z text -z noexecstack -o $@ $< $(GPU_LIBS)
 
-build/wan_gpu.exe: asm/win64_gpu.asm asm/gpu_core.asm $(CORE_SOURCES) $(GPU_HOST_SOURCES) asm/ui_draw.inc asm/uefi/uefi_demo.asm asm/uefi/uefi_tracker.asm build/sm86_kernels.ptz $(GPU_PTX) build/sm86_kernels.cubin
+build/wan_gpu.exe: asm/win64_gpu.asm asm/gpu_core.asm $(CORE_SOURCES) $(GPU_HOST_SOURCES) asm/ui_draw.inc asm/uefi/uefi_demo.asm asm/uefi/uefi_tracker.asm build/sm86_kernels.ptz build/sm120_kernels.ptz $(GPU_PTX) build/sm86_kernels.cubin build/sm120_kernels.cubin
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror -DWIN64 -DGPU_EXE $< -o $@
 
@@ -65,4 +65,14 @@ build/sm86_kernels.cubin: build/sm86_kernels.bin build/sm86_kernels.map asm/gpu/
 	python3 tools/pack_cubin_sm86.py build/sm86_kernels.bin build/sm86_kernels.map asm/gpu/sm86_kernels.asm $@
 
 build/sm86_kernels.ptz: build/sm86_kernels.cubin tools/pack_ptx.py
+	python3 tools/pack_ptx.py $< $@
+
+build/sm120_kernels.bin build/sm120_kernels.map &: asm/gpu/sm120_kernels.asm asm/gpu/sass_sm120.inc
+	mkdir -p build
+	nasm -f bin -Iasm/ -Werror -DMAPFILE=build/sm120_kernels.map $< -o build/sm120_kernels.bin
+
+build/sm120_kernels.cubin: build/sm120_kernels.bin build/sm120_kernels.map asm/gpu/sm120_kernels.asm tools/pack_cubin_sm120.py
+	python3 tools/pack_cubin_sm120.py build/sm120_kernels.bin build/sm120_kernels.map asm/gpu/sm120_kernels.asm $@
+
+build/sm120_kernels.ptz: build/sm120_kernels.cubin tools/pack_ptx.py
 	python3 tools/pack_ptx.py $< $@
