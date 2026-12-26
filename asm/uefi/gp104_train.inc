@@ -1,11 +1,12 @@
 ; Bare-metal GP104 (sm_61) 30-layer W8A32 QLoRA trainer for UEFI BOOTX64.EFI.
-; Fits F=1 (seq <= 1600, rank <= 16, 300 adapters) inside the proven 32-bit
-; PD1[1..7] VA window (0x20000000..0xFFFFFFFF, ~2.36 GiB < 3.5 GiB).
+; Fits F=1..5 (seq <= 7808, rank <= 16, 300 adapters) inside the 64-bit
+; PD1[1..13] VA window (0x20000000..0x1C0000000, up to 6.5 GiB VRAM).
 ; Zero OS, zero CUDA, zero atomics, zero global cross-attn KV cache.
 
 GT_WEIGHTS_BASE equ 0x20000000
-GT_ARENA_LIMIT  equ 0xFFFF0000
-GT_MAX_SEQ      equ 1600
+GT_ARENA_LIMIT  equ 0x1C0000000
+GT_MAX_SEQ      equ 7808
+GT_MAX_F_LAT    equ 5
 GT_MAX_RANK     equ 16
 GT_LAYERS       equ 30
 GT_MODS_PER_L   equ 10
@@ -20,16 +21,16 @@ GT_MAX_DAT      equ 256 * 1024 * 1024
 GT_WBIN_HEADER  equ 68
 GT_WBIN_TABLE   equ 52928
 
-; Adapter table entry (32 bytes):
+; Adapter table entry (48 bytes):
 ; +0:  w_idx (dd)
 ; +4:  in_dim (dd)
 ; +8:  out_dim (dd)
-; +12: a_va (dd)
-; +16: b_va (dd)
-; +20: da_va (dd)
-; +24: db_va (dd)
-; +28: flags/pad (dd)
-GT_ENT_SIZE equ 32
+; +12: pad (dd)
+; +16: a_va (dq)
+; +24: b_va (dq)
+; +32: da_va (dq)
+; +40: db_va (dq)
+GT_ENT_SIZE equ 48
 
 section .rodata
 gt_dat_name:    dw __utf16__('\TRAIN.DAT'),0
@@ -140,88 +141,90 @@ gt_total_t0:    resq 1
 gt_stats_host:  resd 2
 gt_cfg_buf:     resb 4096
 
-; Dynamic GPU VA layout inside PD1[1..7] (all 32-bit, 256-byte aligned)
-gt_arena_base:  resd 1
-gt_arena_end:   resd 1
-gt_va_master:   resd 1
-gt_va_grad:     resd 1
-gt_va_m:        resd 1
-gt_va_v:        resd 1
-gt_va_ckpt:     resd 1
-gt_va_gather:   resd 1
-gt_va_scatter:  resd 1
-gt_va_trig:     resd 1
-gt_va_freq:     resd 1
-gt_va_ones:     resd 1
-gt_va_zeros:    resd 1
-gt_va_x0_f16:   resd 1
-gt_va_x0:       resd 1
-gt_va_eps:      resd 1
-gt_va_xt:       resd 1
-gt_va_patches:  resd 1
-gt_va_vel:      resd 1
-gt_va_d_vel:    resd 1
-gt_va_txt_f16:  resd 1
-gt_va_txt_f32:  resd 1
-gt_va_txt_tmp:  resd 1
-gt_va_ctx:      resd 1
-gt_va_embed:    resd 1
-gt_va_t_tmp:    resd 1
-gt_va_proj:     resd 1
-gt_va_mod:      resd 1
-gt_va_head_mod: resd 1
-gt_va_x:        resd 1
-gt_va_normed0:  resd 1
-gt_va_q_raw:    resd 1
-gt_va_k_raw:    resd 1
-gt_va_q:        resd 1
-gt_va_k:        resd 1
-gt_va_v_act:    resd 1
-gt_va_attn_o:   resd 1
-gt_va_mid0:     resd 1
-gt_va_normed1:  resd 1
-gt_va_cq_raw:   resd 1
-gt_va_cq:       resd 1
-gt_va_ck_raw:   resd 1
-gt_va_ck:       resd 1
-gt_va_cv:       resd 1
-gt_va_c_o:      resd 1
-gt_va_mid1:     resd 1
-gt_va_normed2:  resd 1
-gt_va_ffn_pre:  resd 1
-gt_va_ffn_act:  resd 1
-gt_va_d_x:      resd 1
-gt_va_d_tmp:    resd 1
-gt_va_d_normed: resd 1
-gt_va_d_q:      resd 1
-gt_va_d_k:      resd 1
-gt_va_d_v:      resd 1
-gt_va_d_o:      resd 1
-gt_va_d_ffn:    resd 1
-gt_va_lse0:     resd 1
-gt_va_lse1:     resd 1
-gt_va_delta:    resd 1
-gt_va_low:      resd 1
-gt_va_low_g:    resd 1
-gt_va_partials: resd 1
-gt_va_scalar:   resd 1
+; Dynamic GPU VA layout inside PD1[1..13] (all 64-bit, 256-byte aligned)
+alignb 8
+gt_arena_base:  resq 1
+gt_arena_end:   resq 1
+gt_arena_limit: resq 1
+gt_va_master:   resq 1
+gt_va_grad:     resq 1
+gt_va_m:        resq 1
+gt_va_v:        resq 1
+gt_va_ckpt:     resq 1
+gt_va_gather:   resq 1
+gt_va_scatter:  resq 1
+gt_va_trig:     resq 1
+gt_va_freq:     resq 1
+gt_va_ones:     resq 1
+gt_va_zeros:    resq 1
+gt_va_x0_f16:   resq 1
+gt_va_x0:       resq 1
+gt_va_eps:      resq 1
+gt_va_xt:       resq 1
+gt_va_patches:  resq 1
+gt_va_vel:      resq 1
+gt_va_d_vel:    resq 1
+gt_va_txt_f16:  resq 1
+gt_va_txt_f32:  resq 1
+gt_va_txt_tmp:  resq 1
+gt_va_ctx:      resq 1
+gt_va_embed:    resq 1
+gt_va_t_tmp:    resq 1
+gt_va_proj:     resq 1
+gt_va_mod:      resq 1
+gt_va_head_mod: resq 1
+gt_va_x:        resq 1
+gt_va_normed0:  resq 1
+gt_va_q_raw:    resq 1
+gt_va_k_raw:    resq 1
+gt_va_q:        resq 1
+gt_va_k:        resq 1
+gt_va_v_act:    resq 1
+gt_va_attn_o:   resq 1
+gt_va_mid0:     resq 1
+gt_va_normed1:  resq 1
+gt_va_cq_raw:   resq 1
+gt_va_cq:       resq 1
+gt_va_ck_raw:   resq 1
+gt_va_ck:       resq 1
+gt_va_cv:       resq 1
+gt_va_c_o:      resq 1
+gt_va_mid1:     resq 1
+gt_va_normed2:  resq 1
+gt_va_ffn_pre:  resq 1
+gt_va_ffn_act:  resq 1
+gt_va_d_x:      resq 1
+gt_va_d_tmp:    resq 1
+gt_va_d_normed: resq 1
+gt_va_d_q:      resq 1
+gt_va_d_k:      resq 1
+gt_va_d_v:      resq 1
+gt_va_d_o:      resq 1
+gt_va_d_ffn:    resq 1
+gt_va_lse0:     resq 1
+gt_va_lse1:     resq 1
+gt_va_delta:    resq 1
+gt_va_low:      resq 1
+gt_va_low_g:    resq 1
+gt_va_partials: resq 1
+gt_va_scalar:   resq 1
 
 ; Scratch call arguments for lora_fwd / lora_bwd
-gt_arg_src:     resd 1
-gt_arg_dst:     resd 1
-gt_arg_dy:      resd 1
-gt_arg_dx:      resd 1
+gt_arg_src:     resq 1
+gt_arg_dst:     resq 1
+gt_arg_dy:      resq 1
+gt_arg_dx:      resq 1
+gt_arg_x_in:    resq 1
+gt_arg_x_out:   resq 1
+gt_tmp_w:       resq 1
+gt_tmp_sw:      resq 1
+gt_tmp_b:       resq 1
 gt_arg_m:       resd 1
 gt_arg_accum:   resd 1
 gt_arg_layer:   resd 1
-gt_arg_x_in:    resd 1
-gt_arg_x_out:   resd 1
 gt_arg_need_dx: resd 1
 gt_tmp_gx:      resd 1
 gt_tmp_gy:      resd 1
-gt_tmp_w:       resd 1
-gt_tmp_sw:      resd 1
-gt_tmp_b:       resd 1
 
 alignb 8
 gt_adapters:    resb GT_ADAPTERS * GT_ENT_SIZE
@@ -559,18 +562,25 @@ gt_fill_normal:
     pop rbx
     ret
 
-; Initialize Training Arena VA map starting at eax (weights end VA).
+; Initialize Training Arena VA map starting at rax (64-bit weights end VA).
 ; Requires [seq], [latent_count], [gt_rank] to be set.
-; Returns CF=0 on success (gt_arena_end <= GT_ARENA_LIMIT), CF=1 on overflow.
+; Uses [gt_arena_limit] if non-zero, else GT_ARENA_LIMIT.
+; Returns CF=0 on success (gt_arena_end <= limit), CF=1 on overflow.
 gt_init_arena:
     push rbx
     push rbp
     push r12
     push r13
-    add eax,255
-    and eax,-256
-    mov [gt_arena_base],eax
-    mov ebp,eax                 ; 64-bit zero-extended bump cursor in rbp
+    add rax,255
+    and rax,-256
+    mov [gt_arena_base],rax
+    mov rbp,rax                 ; 64-bit bump cursor in rbp
+    mov r10,[gt_arena_limit]
+    test r10,r10
+    jnz .have_lim
+    mov r10,GT_ARENA_LIMIT
+    mov [gt_arena_limit],r10
+.have_lim:
 
     ; Compute total LoRA parameters across 30 layers x 10 modules
     lea r8,[gt_mod_in]
@@ -592,16 +602,15 @@ gt_init_arena:
     jb .cnt_l
     mov [gt_n_params],r12d
 
-    ; Helper macro: bump-allocate %2 bytes (rounded to 256B), store VA in [%1]
+    ; Helper macro: bump-allocate %2 bytes (rounded to 256B), store 64-bit VA in [%1]
 %macro gt_alloc 2
     mov eax,%2
     add rax,255
     and rax,-256
     lea rdx,[rbp+rax]
-    mov rcx,GT_ARENA_LIMIT
-    cmp rdx,rcx
+    cmp rdx,[gt_arena_limit]
     ja .overflow
-    mov [%1],ebp
+    mov [%1],rbp
     mov rbp,rdx
 %endmacro
 
@@ -613,7 +622,7 @@ gt_init_arena:
     gt_alloc gt_va_m,      r8d
     gt_alloc gt_va_v,      r8d
 
-    ; Populate 300 adapter descriptors (gt_adapters)
+    ; Populate 300 adapter descriptors (gt_adapters, 48 bytes each)
     lea r13,[gt_adapters]
     xor r8d,r8d                 ; running param offset (elements)
     xor ebx,ebx                 ; layer
@@ -632,26 +641,26 @@ gt_init_arena:
     mov r10d,[r11+rcx*4]
     mov [r13+4],r9d             ; in_dim
     mov [r13+8],r10d            ; out_dim
+    mov dword [r13+12],0        ; pad
     mov eax,r8d
-    shl eax,2
-    mov edx,[gt_va_master]
-    add edx,eax
-    mov [r13+12],edx            ; a_va
-    mov edx,[gt_va_grad]
-    add edx,eax
-    mov [r13+20],edx            ; da_va
+    shl rax,2
+    mov rdx,[gt_va_master]
+    add rdx,rax
+    mov [r13+16],rdx            ; a_va (64-bit)
+    mov rdx,[gt_va_grad]
+    add rdx,rax
+    mov [r13+32],rdx            ; da_va (64-bit)
     mov eax,r9d
     imul eax,[gt_rank]
     add r8d,eax
     mov eax,r8d
-    shl eax,2
-    mov edx,[gt_va_master]
-    add edx,eax
-    mov [r13+16],edx            ; b_va
-    mov edx,[gt_va_grad]
-    add edx,eax
-    mov [r13+24],edx            ; db_va
-    mov dword [r13+28],0
+    shl rax,2
+    mov rdx,[gt_va_master]
+    add rdx,rax
+    mov [r13+24],rdx            ; b_va (64-bit)
+    mov rdx,[gt_va_grad]
+    add rdx,rax
+    mov [r13+40],rdx            ; db_va (64-bit)
     mov eax,r10d
     imul eax,[gt_rank]
     add r8d,eax
@@ -776,7 +785,7 @@ gt_init_arena:
     gt_alloc gt_va_partials, eax
     gt_alloc gt_va_scalar,   256
 
-    mov [gt_arena_end],ebp
+    mov [gt_arena_end],rbp
 
     mov eax,[seq]
     add eax,3
@@ -1168,9 +1177,12 @@ gp_load_train:
     jz .bad
     mov [gt_dat_count],eax
     mov eax,[rsi+16]
-    cmp eax,1                   ; F=1 inside 32-bit PD1[1..7] arena
-    jne .bad
+    test eax,eax
+    jz .bad
+    cmp eax,GT_MAX_F_LAT        ; F=1..5 (up to 17 frames) inside 64-bit PD1[1..13] arena
+    ja .bad
     mov [gt_f_lat],eax
+    mov r9d,eax
     mov eax,[rsi+20]            ; h_lat
     test eax,1
     jnz .bad
@@ -1201,8 +1213,12 @@ gp_load_train:
     jz .bad
     cmp rdx,GT_MAX_SEQ
     ja .bad
+    imul rdx,r9                 ; 64-bit f_lat * grid_h * grid_w
+    cmp rdx,GT_MAX_SEQ
+    ja .bad
     mov [seq],edx
-    imul eax,ecx                ; safe: h_lat * w_lat = 4 * seq <= 6400
+    imul eax,ecx                ; safe: h_lat * w_lat <= 4 * seq <= 31232
+    imul eax,r9d                ; safe: f_lat * h_lat * w_lat = 4 * seq <= 31232
     mov [volume],eax
     imul edx,eax,16
     mov [latent_count],edx
@@ -1407,10 +1423,9 @@ gt_upload_weights:
 .upload:
     mov eax,ecx                 ; zero-extend byte count into rax
     lea rdx,[rbp+rax]
-    mov r8,GT_ARENA_LIMIT
-    cmp rdx,r8
+    cmp rdx,[gt_arena_limit]
     ja .bad
-    mov edi,ebp
+    mov rdi,rbp
     mov rbp,rdx
     call gp104_ce_h2d
     add rbx,64
@@ -1418,7 +1433,7 @@ gt_upload_weights:
     sub rax,[wbin_ptr]
     cmp eax,GT_WBIN_TABLE
     jb .tensor
-    mov eax,ebp
+    mov rax,rbp
     clc
     jmp .out
 .bad:
@@ -1430,11 +1445,11 @@ gt_upload_weights:
     pop rbx
     ret
 
-; Zero ecx bytes of GPU VRAM starting at edi using first 8 MiB of [d_scratch].
+; Zero ecx bytes of GPU VRAM starting at 64-bit VA rdi using first 8 MiB of [d_scratch].
 gt_zero_vram:
     push rbx
     push rbp
-    mov ebx,edi
+    mov rbx,rdi
     mov ebp,ecx
     mov rdi,[d_scratch]
     mov ecx,0x800000 / 8
@@ -1452,11 +1467,11 @@ gt_zero_vram:
     cmp ebp,ecx
     cmovb ecx,ebp
     push rcx
-    mov edi,ebx
+    mov rdi,rbx
     mov rsi,[d_scratch]
     call gp104_ce_h2d
     pop rcx
-    add ebx,ecx
+    add rbx,rcx
     sub ebp,ecx
     jmp .chunk
 .done:
@@ -1476,11 +1491,11 @@ gt_upload_tables:
     xor eax,eax
     mov ecx,GT_DIM
     rep stosd
-    mov edi,[gt_va_ones]
+    mov rdi,[gt_va_ones]
     mov rsi,[d_scratch]
     mov ecx,6 * GT_DIM * 4
     call gp104_ce_h2d
-    mov edi,[gt_va_zeros]
+    mov rdi,[gt_va_zeros]
     mov rsi,[d_scratch]
     add rsi,6 * GT_DIM * 4
     mov ecx,GT_DIM * 4
@@ -1496,7 +1511,7 @@ gt_upload_tables:
     add rsi,8
     add rdi,4
     loop .freq
-    mov edi,[gt_va_freq]
+    mov rdi,[gt_va_freq]
     mov rsi,[d_scratch]
     mov ecx,512
     call gp104_ce_h2d
@@ -1574,12 +1589,12 @@ gt_upload_tables:
     cmp ebx,[seq]
     jb .patch
 
-    mov edi,[gt_va_trig]
+    mov rdi,[gt_va_trig]
     mov rsi,[d_scratch]
     mov ecx,[seq]
     shl ecx,9
     call gp104_ce_h2d
-    mov edi,[gt_va_gather]
+    mov rdi,[gt_va_gather]
     mov rsi,[d_scratch]
     mov eax,[seq]
     shl eax,9
@@ -1587,7 +1602,7 @@ gt_upload_tables:
     mov ecx,[seq]
     shl ecx,8
     call gp104_ce_h2d
-    mov edi,[gt_va_scatter]
+    mov rdi,[gt_va_scatter]
     mov rsi,[d_scratch]
     mov eax,[seq]
     imul eax,768
@@ -1609,25 +1624,25 @@ gt_init_lora_gpu:
     mov eax,1337
 .seed_ok:
     mov [gt_rng_state],rax
-    mov ebp,[gt_va_master]
+    mov rbp,[gt_va_master]
     xor ebx,ebx                 ; layer 0..29
 .layer:
     mov rdi,[d_scratch]
     call gt_init_layer_master   ; returns ecx = bytes for this layer
     push rcx
-    mov edi,ebp
+    mov rdi,rbp
     mov rsi,[d_scratch]
     call gp104_ce_h2d
     pop rcx
-    add ebp,ecx
+    add rbp,rcx
     inc ebx
     cmp ebx,GT_LAYERS
     jb .layer
-    mov edi,[gt_va_m]
+    mov rdi,[gt_va_m]
     mov ecx,[gt_n_params]
     shl ecx,2
     call gt_zero_vram
-    mov edi,[gt_va_v]
+    mov rdi,[gt_va_v]
     mov ecx,[gt_n_params]
     shl ecx,2
     call gt_zero_vram
@@ -1644,18 +1659,22 @@ gt_encode_context:
     mov eax,[latent_count]
     shl eax,1
     add rsi,rax                 ; points to sample txt_f16
-    mov edi,[gt_va_txt_f16]
+    mov rdi,[gt_va_txt_f16]
     mov ecx,GT_TEXT_LEN * GT_TEXT_DIM * 2
     call gp104_ce_h2d
-    gp_launch f16_to_f32, (GT_TEXT_LEN*GT_TEXT_DIM+255)/256, 1, 256, [gt_va_txt_f16], [gt_va_txt_f32], GT_TEXT_LEN*GT_TEXT_DIM
+    gp_launch64 f16_to_f32, (GT_TEXT_LEN*GT_TEXT_DIM+255)/256, 1, 256, [gt_va_txt_f16], [gt_va_txt_f32], GT_TEXT_LEN*GT_TEXT_DIM
     lea r13,[d_weights]
-    gp_launch linear, GT_DIM, GT_TEXT_LEN, 32, [gt_va_txt_f32], [r13+2*4], [r13+3*4], [gt_va_txt_tmp], GT_TEXT_DIM, GT_DIM
-    gp_launch silu_mul, GT_DIM/256, GT_TEXT_LEN, 256, [gt_va_txt_tmp], [gt_va_txt_tmp], 1
-    gp_launch linear, GT_DIM, GT_TEXT_LEN, 32, [gt_va_txt_tmp], [r13+4*4], [r13+5*4], [gt_va_ctx], GT_DIM, GT_DIM
+    mov r8d,[r13+2*4]
+    mov r9d,[r13+3*4]
+    gp_launch64 linear, GT_DIM, GT_TEXT_LEN, 32, [gt_va_txt_f32], r8, r9, [gt_va_txt_tmp], GT_TEXT_DIM, GT_DIM
+    gp_launch64 silu_mul, GT_DIM/256, GT_TEXT_LEN, 256, [gt_va_txt_tmp], [gt_va_txt_tmp], 1
+    mov r8d,[r13+4*4]
+    mov r9d,[r13+5*4]
+    gp_launch64 linear, GT_DIM, GT_TEXT_LEN, 32, [gt_va_txt_tmp], r8, r9, [gt_va_ctx], GT_DIM, GT_DIM
     ret
 
 ; LoRA forward: dst = W8A32(src) + scale * (src @ A^T) @ B^T
-; Inputs: rbx = adapter entry ptr (gt_adapters + idx*32),
+; Inputs: rbx = adapter entry ptr (gt_adapters + idx*48),
 ;         [gt_arg_src], [gt_arg_dst], [gt_arg_m]
 gt_lora_fwd:
     mov r8d,[rbx+0]             ; w_idx
@@ -1663,13 +1682,13 @@ gt_lora_fwd:
     mov r10d,[rbx+8]            ; out_dim
     lea r13,[d_weights]
     mov eax,[r13+r8*4]
-    mov [gt_tmp_w],eax
+    mov [gt_tmp_w],rax
     mov ecx,r9d
-    imul ecx,r10d
-    add eax,ecx
-    mov [gt_tmp_sw],eax
+    imul rcx,r10
+    add rax,rcx
+    mov [gt_tmp_sw],rax
     mov eax,[r13+r8*4+4]
-    mov [gt_tmp_b],eax
+    mov [gt_tmp_b],rax
 
     mov eax,r10d
     shr eax,6                   ; out_dim / 64
@@ -1678,7 +1697,7 @@ gt_lora_fwd:
     add eax,63
     shr eax,6                   ; (m + 63) / 64
     mov [gt_tmp_gy],eax
-    gp_launch gemm_w8a32_fwd, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [gt_tmp_w], [gt_tmp_sw], [gt_tmp_b], [gt_arg_dst], [gt_arg_m], [rbx+8], [rbx+4]
+    gp_launch64 gemm_w8a32_fwd, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [gt_tmp_w], [gt_tmp_sw], [gt_tmp_b], [gt_arg_dst], [gt_arg_m], [rbx+8], [rbx+4]
 
     mov eax,[gt_rank]
     add eax,15
@@ -1688,13 +1707,13 @@ gt_lora_fwd:
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [rbx+12], [gt_va_low], [gt_arg_m], [gt_rank], [rbx+4], __float32__(1.0), 0
+    gp_launch64 gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [rbx+16], [gt_va_low], [gt_arg_m], [gt_rank], [rbx+4], __float32__(1.0), 0
 
     mov eax,[rbx+8]
     add eax,15
     shr eax,4
     mov [gt_tmp_gx],eax
-    gp_launch gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low], [rbx+16], [gt_arg_dst], [gt_arg_m], [rbx+8], [gt_rank], [gt_scale_f], __float32__(1.0)
+    gp_launch64 gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low], [rbx+24], [gt_arg_dst], [gt_arg_m], [rbx+8], [gt_rank], [gt_scale_f], __float32__(1.0)
     ret
 
 ; LoRA backward: computes dB, dA, and optionally dX (when [gt_arg_dx] != 0).
@@ -1709,21 +1728,21 @@ gt_lora_bwd:
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [rbx+12], [gt_va_low], [gt_arg_m], [gt_rank], [rbx+4], __float32__(1.0), 0
+    gp_launch64 gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [rbx+16], [gt_va_low], [gt_arg_m], [gt_rank], [rbx+4], __float32__(1.0), 0
 
     ; 2. dB = scale * dY^T @ low  [out_dim, r]
     mov eax,[rbx+8]
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_tn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [gt_va_low], [rbx+24], [rbx+8], [gt_rank], [gt_arg_m], [gt_scale_f], 0
+    gp_launch64 gemm_fp32_tn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [gt_va_low], [rbx+40], [rbx+8], [gt_rank], [gt_arg_m], [gt_scale_f], 0
 
     ; 3. low_g = scale * dY @ B  [m, r]
     mov eax,[gt_arg_m]
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_nn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [rbx+16], [gt_va_low_g], [gt_arg_m], [gt_rank], [rbx+8], [gt_scale_f], 0
+    gp_launch64 gemm_fp32_nn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [rbx+24], [gt_va_low_g], [gt_arg_m], [gt_rank], [rbx+8], [gt_scale_f], 0
 
     ; 4. dA = low_g^T @ src  [r, in_dim]
     mov eax,[rbx+4]
@@ -1734,21 +1753,21 @@ gt_lora_bwd:
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_tn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low_g], [gt_arg_src], [rbx+20], [gt_rank], [rbx+4], [gt_arg_m], __float32__(1.0), 0
+    gp_launch64 gemm_fp32_tn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low_g], [gt_arg_src], [rbx+32], [gt_rank], [rbx+4], [gt_arg_m], __float32__(1.0), 0
 
     ; 5. Optional dX = dY @ W8 + low_g @ A (with accum flag)
-    cmp dword [gt_arg_dx],0
+    cmp qword [gt_arg_dx],0
     je .done
     mov r8d,[rbx+0]             ; w_idx
     mov r9d,[rbx+4]             ; in_dim
     mov r10d,[rbx+8]            ; out_dim
     lea r13,[d_weights]
     mov eax,[r13+r8*4]
-    mov [gt_tmp_w],eax
+    mov [gt_tmp_w],rax
     mov ecx,r9d
-    imul ecx,r10d
-    add eax,ecx
-    mov [gt_tmp_sw],eax
+    imul rcx,r10
+    add rax,rcx
+    mov [gt_tmp_sw],rax
 
     mov eax,r9d
     shr eax,6                   ; in_dim / 64
@@ -1757,7 +1776,7 @@ gt_lora_bwd:
     add eax,63
     shr eax,6
     mov [gt_tmp_gy],eax
-    gp_launch gemm_w8_bwd, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [gt_tmp_w], [gt_tmp_sw], [gt_arg_dx], [gt_arg_m], [rbx+8], [rbx+4], [gt_arg_accum]
+    gp_launch64 gemm_w8_bwd, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_dy], [gt_tmp_w], [gt_tmp_sw], [gt_arg_dx], [gt_arg_m], [rbx+8], [rbx+4], [gt_arg_accum]
 
     mov eax,[rbx+4]
     add eax,15
@@ -1767,15 +1786,15 @@ gt_lora_bwd:
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
-    gp_launch gemm_fp32_nn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low_g], [rbx+12], [gt_arg_dx], [gt_arg_m], [rbx+4], [gt_rank], __float32__(1.0), __float32__(1.0)
+    gp_launch64 gemm_fp32_nn, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low_g], [rbx+16], [gt_arg_dx], [gt_arg_m], [rbx+4], [gt_rank], __float32__(1.0), __float32__(1.0)
 .done:
     ret
 
 %macro gt_call_lora_fwd 4
-    mov eax,%1
-    mov [gt_arg_src],eax
-    mov eax,%2
-    mov [gt_arg_dst],eax
+    mov rax,%1
+    mov [gt_arg_src],rax
+    mov rax,%2
+    mov [gt_arg_dst],rax
     mov eax,%4
     mov [gt_arg_m],eax
     lea rbx,[rbp + (%3) * GT_ENT_SIZE]
@@ -1783,12 +1802,12 @@ gt_lora_bwd:
 %endmacro
 
 %macro gt_call_lora_bwd 6
-    mov eax,%1
-    mov [gt_arg_src],eax
-    mov eax,%2
-    mov [gt_arg_dy],eax
-    mov eax,%3
-    mov [gt_arg_dx],eax
+    mov rax,%1
+    mov [gt_arg_src],rax
+    mov rax,%2
+    mov [gt_arg_dy],rax
+    mov rax,%3
+    mov [gt_arg_dx],rax
     mov eax,%5
     mov [gt_arg_m],eax
     mov dword [gt_arg_accum],%6
@@ -1812,12 +1831,13 @@ gt_block_forward:
     lea r13,[r13+rax*4]         ; r13 = &d_weights[1000 + layer*64]
 
     ; mod = proj + W[base]
-    gp_launch gate_add, 6*GT_DIM/256, 1, 256, [gt_va_proj], [r13+0], [gt_va_ones], [gt_va_mod]
+    mov r10d,[r13+0]
+    gp_launch64 gate_add, 6*GT_DIM/256, 1, 256, [gt_va_proj], r10, [gt_va_ones], [gt_va_mod]
 
     ; Self-attention
-    mov r8d,[gt_va_mod]
-    add r8d,GT_DIM * 4
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_arg_x_in], [gt_va_normed0], r8d, [gt_va_mod], 0, 1
+    mov r8,[gt_va_mod]
+    add r8,GT_DIM * 4
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_arg_x_in], [gt_va_normed0], r8, [gt_va_mod], 0, 1
     gt_call_lora_fwd [gt_va_normed0], [gt_va_q_raw], 0, [seq]
     gt_call_lora_fwd [gt_va_normed0], [gt_va_k_raw], 1, [seq]
     gt_call_lora_fwd [gt_va_normed0], [gt_va_v_act], 2, [seq]
@@ -1827,15 +1847,17 @@ gt_block_forward:
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_q_raw], [gt_va_q], [r13+9*4], [gt_va_zeros], 1, 0
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_k_raw], [gt_va_k], [r13+10*4], [gt_va_zeros], 1, 0
-    gp_launch rope_3d, GT_HEADS, [seq], 64, [gt_va_q], [gt_va_q], [gt_va_trig]
-    gp_launch rope_3d, GT_HEADS, [seq], 64, [gt_va_k], [gt_va_k], [gt_va_trig]
-    gp_launch_3d flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_attn_o], [gt_va_lse0], [seq], [seq], GT_HEADS
+    mov r10d,[r13+9*4]
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_q_raw], [gt_va_q], r10, [gt_va_zeros], 1, 0
+    mov r10d,[r13+10*4]
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_k_raw], [gt_va_k], r10, [gt_va_zeros], 1, 0
+    gp_launch64 rope_3d, GT_HEADS, [seq], 64, [gt_va_q], [gt_va_q], [gt_va_trig]
+    gp_launch64 rope_3d, GT_HEADS, [seq], 64, [gt_va_k], [gt_va_k], [gt_va_trig]
+    gp_launch_3d64 flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_attn_o], [gt_va_lse0], [seq], [seq], GT_HEADS
     gt_call_lora_fwd [gt_va_attn_o], [gt_va_d_tmp], 3, [seq]
-    mov r8d,[gt_va_mod]
-    add r8d,2 * GT_DIM * 4
-    gp_launch gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_arg_x_in], r8d, [gt_va_mid0]
+    mov r8,[gt_va_mod]
+    add r8,2 * GT_DIM * 4
+    gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_arg_x_in], r8, [gt_va_mid0]
 
     ; Cross-attention (live K/V recompute, zero KV cache)
     mov eax,[gt_arg_layer]
@@ -1843,7 +1865,9 @@ gt_block_forward:
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_mid0], [gt_va_normed1], [r13+11*4], [r13+12*4], 0, 0
+    mov r10d,[r13+11*4]
+    mov r11d,[r13+12*4]
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_mid0], [gt_va_normed1], r10, r11, 0, 0
     gt_call_lora_fwd [gt_va_normed1], [gt_va_cq_raw], 4, [seq]
     gt_call_lora_fwd [gt_va_ctx],     [gt_va_ck_raw], 5, GT_TEXT_LEN
     gt_call_lora_fwd [gt_va_ctx],     [gt_va_cv],     6, GT_TEXT_LEN
@@ -1852,24 +1876,26 @@ gt_block_forward:
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_cq_raw], [gt_va_cq], [r13+21*4], [gt_va_zeros], 1, 0
-    gp_launch rmsnorm_mod, GT_TEXT_LEN, 1, 256, [gt_va_ck_raw], [gt_va_ck], [r13+22*4], [gt_va_zeros], 1, 0
-    gp_launch_3d flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_c_o], [gt_va_lse1], [seq], GT_TEXT_LEN, GT_HEADS
+    mov r10d,[r13+21*4]
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_cq_raw], [gt_va_cq], r10, [gt_va_zeros], 1, 0
+    mov r10d,[r13+22*4]
+    gp_launch64 rmsnorm_mod, GT_TEXT_LEN, 1, 256, [gt_va_ck_raw], [gt_va_ck], r10, [gt_va_zeros], 1, 0
+    gp_launch_3d64 flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_c_o], [gt_va_lse1], [seq], GT_TEXT_LEN, GT_HEADS
     gt_call_lora_fwd [gt_va_c_o], [gt_va_d_tmp], 7, [seq]
-    gp_launch gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid0], [gt_va_ones], [gt_va_mid1]
+    gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid0], [gt_va_ones], [gt_va_mid1]
 
     ; FFN
-    mov r8d,[gt_va_mod]
-    add r8d,4 * GT_DIM * 4
-    mov r9d,[gt_va_mod]
-    add r9d,3 * GT_DIM * 4
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_mid1], [gt_va_normed2], r8d, r9d, 0, 1
+    mov r8,[gt_va_mod]
+    add r8,4 * GT_DIM * 4
+    mov r9,[gt_va_mod]
+    add r9,3 * GT_DIM * 4
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_mid1], [gt_va_normed2], r8, r9, 0, 1
     gt_call_lora_fwd [gt_va_normed2], [gt_va_ffn_pre], 8, [seq]
-    gp_launch silu_mul, GT_HIDDEN/256, [seq], 256, [gt_va_ffn_pre], [gt_va_ffn_act], 1
+    gp_launch64 silu_mul, GT_HIDDEN/256, [seq], 256, [gt_va_ffn_pre], [gt_va_ffn_act], 1
     gt_call_lora_fwd [gt_va_ffn_act], [gt_va_d_tmp], 9, [seq]
-    mov r8d,[gt_va_mod]
-    add r8d,5 * GT_DIM * 4
-    gp_launch gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid1], r8d, [gt_arg_x_out]
+    mov r8,[gt_va_mod]
+    add r8,5 * GT_DIM * 4
+    gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid1], r8, [gt_arg_x_out]
 
     pop r13
     pop rbp
@@ -1882,8 +1908,8 @@ gt_block_backward:
     push rbp
     push r13
     ; Rematerialize block activations (dummy output to d_normed)
-    mov eax,[gt_va_d_normed]
-    mov [gt_arg_x_out],eax
+    mov rax,[gt_va_d_normed]
+    mov [gt_arg_x_out],rax
     call gt_block_forward
 
     mov eax,[gt_arg_layer]
@@ -1892,28 +1918,30 @@ gt_block_backward:
     add rbp,rax
 
     ; FFN backward
-    mov r8d,[gt_va_mod]
-    add r8d,5 * GT_DIM * 4
-    gp_launch gate_bwd, GT_DIM/256, [seq], 256, [gt_va_d_x], r8d, [gt_va_d_tmp]
+    mov r8,[gt_va_mod]
+    add r8,5 * GT_DIM * 4
+    gp_launch64 gate_bwd, GT_DIM/256, [seq], 256, [gt_va_d_x], r8, [gt_va_d_tmp]
     gt_call_lora_bwd [gt_va_ffn_act], [gt_va_d_tmp], [gt_va_d_ffn], 9, [seq], 0
-    gp_launch gelu_tanh_bwd, GT_HIDDEN/256, [seq], 256, [gt_va_ffn_pre], [gt_va_d_ffn], [gt_va_d_ffn]
+    gp_launch64 gelu_tanh_bwd, GT_HIDDEN/256, [seq], 256, [gt_va_ffn_pre], [gt_va_d_ffn], [gt_va_d_ffn]
     gt_call_lora_bwd [gt_va_normed2], [gt_va_d_ffn], [gt_va_d_normed], 8, [seq], 0
-    mov r8d,[gt_va_mod]
-    add r8d,4 * GT_DIM * 4
-    gp_launch layernorm_adaln_bwd, [seq], 1, 256, [gt_va_mid1], [gt_va_d_normed], r8d, [gt_va_d_x], [gt_va_d_x], 1, 1
+    mov r8,[gt_va_mod]
+    add r8,4 * GT_DIM * 4
+    gp_launch64 layernorm_adaln_bwd, [seq], 1, 256, [gt_va_mid1], [gt_va_d_normed], r8, [gt_va_d_x], [gt_va_d_x], 1, 1
 
     ; Cross-attention backward
     gt_call_lora_bwd [gt_va_c_o], [gt_va_d_x], [gt_va_d_o], 7, [seq], 0
-    gp_launch_3d flash_delta, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_c_o], [gt_va_d_o], [gt_va_delta], [seq], GT_HEADS
-    gp_launch_3d flash_dq,    [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_d_o], [gt_va_lse1], [gt_va_delta], [gt_va_d_q], [seq], GT_TEXT_LEN, GT_HEADS
-    gp_launch_3d flash_dkv,   [gt_gk_c], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_d_o], [gt_va_lse1], [gt_va_delta], [gt_va_d_k], [gt_va_d_v], [seq], GT_TEXT_LEN, GT_HEADS
+    gp_launch_3d64 flash_delta, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_c_o], [gt_va_d_o], [gt_va_delta], [seq], GT_HEADS
+    gp_launch_3d64 flash_dq,    [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_d_o], [gt_va_lse1], [gt_va_delta], [gt_va_d_q], [seq], GT_TEXT_LEN, GT_HEADS
+    gp_launch_3d64 flash_dkv,   [gt_gk_c], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_d_o], [gt_va_lse1], [gt_va_delta], [gt_va_d_k], [gt_va_d_v], [seq], GT_TEXT_LEN, GT_HEADS
     mov eax,[gt_arg_layer]
     shl eax,6
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch rmsnorm_bwd, [seq], 1, 256, [gt_va_cq_raw], [gt_va_d_q], [r13+21*4], [gt_va_d_q]
-    gp_launch rmsnorm_bwd, GT_TEXT_LEN, 1, 256, [gt_va_ck_raw], [gt_va_d_k], [r13+22*4], [gt_va_d_k]
+    mov r10d,[r13+21*4]
+    gp_launch64 rmsnorm_bwd, [seq], 1, 256, [gt_va_cq_raw], [gt_va_d_q], r10, [gt_va_d_q]
+    mov r10d,[r13+22*4]
+    gp_launch64 rmsnorm_bwd, GT_TEXT_LEN, 1, 256, [gt_va_ck_raw], [gt_va_d_k], r10, [gt_va_d_k]
     gt_call_lora_bwd [gt_va_normed1], [gt_va_d_q], [gt_va_d_normed], 4, [seq], 0
     gt_call_lora_bwd [gt_va_ctx],     [gt_va_d_k], 0,                5, GT_TEXT_LEN, 0
     gt_call_lora_bwd [gt_va_ctx],     [gt_va_d_v], 0,                6, GT_TEXT_LEN, 0
@@ -1922,33 +1950,36 @@ gt_block_backward:
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch layernorm_adaln_bwd, [seq], 1, 256, [gt_va_mid0], [gt_va_d_normed], [r13+11*4], [gt_va_d_x], [gt_va_d_x], 0, 1
+    mov r10d,[r13+11*4]
+    gp_launch64 layernorm_adaln_bwd, [seq], 1, 256, [gt_va_mid0], [gt_va_d_normed], r10, [gt_va_d_x], [gt_va_d_x], 0, 1
 
     ; Self-attention backward
-    mov r8d,[gt_va_mod]
-    add r8d,2 * GT_DIM * 4
-    gp_launch gate_bwd, GT_DIM/256, [seq], 256, [gt_va_d_x], r8d, [gt_va_d_tmp]
+    mov r8,[gt_va_mod]
+    add r8,2 * GT_DIM * 4
+    gp_launch64 gate_bwd, GT_DIM/256, [seq], 256, [gt_va_d_x], r8, [gt_va_d_tmp]
     gt_call_lora_bwd [gt_va_attn_o], [gt_va_d_tmp], [gt_va_d_o], 3, [seq], 0
-    gp_launch_3d flash_delta, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_attn_o], [gt_va_d_o], [gt_va_delta], [seq], GT_HEADS
-    gp_launch_3d flash_dq,    [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_d_o], [gt_va_lse0], [gt_va_delta], [gt_va_d_q], [seq], [seq], GT_HEADS
-    gp_launch_3d flash_dkv,   [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_d_o], [gt_va_lse0], [gt_va_delta], [gt_va_d_k], [gt_va_d_v], [seq], [seq], GT_HEADS
-    gp_launch rope_3d_bwd, GT_HEADS, [seq], 64, [gt_va_d_q], [gt_va_d_q], [gt_va_trig]
-    gp_launch rope_3d_bwd, GT_HEADS, [seq], 64, [gt_va_d_k], [gt_va_d_k], [gt_va_trig]
+    gp_launch_3d64 flash_delta, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_attn_o], [gt_va_d_o], [gt_va_delta], [seq], GT_HEADS
+    gp_launch_3d64 flash_dq,    [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_d_o], [gt_va_lse0], [gt_va_delta], [gt_va_d_q], [seq], [seq], GT_HEADS
+    gp_launch_3d64 flash_dkv,   [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_d_o], [gt_va_lse0], [gt_va_delta], [gt_va_d_k], [gt_va_d_v], [seq], [seq], GT_HEADS
+    gp_launch64 rope_3d_bwd, GT_HEADS, [seq], 64, [gt_va_d_q], [gt_va_d_q], [gt_va_trig]
+    gp_launch64 rope_3d_bwd, GT_HEADS, [seq], 64, [gt_va_d_k], [gt_va_d_k], [gt_va_trig]
     mov eax,[gt_arg_layer]
     shl eax,6
     add eax,1000
     lea r13,[d_weights]
     lea r13,[r13+rax*4]
-    gp_launch rmsnorm_bwd, [seq], 1, 256, [gt_va_q_raw], [gt_va_d_q], [r13+9*4], [gt_va_d_q]
-    gp_launch rmsnorm_bwd, [seq], 1, 256, [gt_va_k_raw], [gt_va_d_k], [r13+10*4], [gt_va_d_k]
+    mov r10d,[r13+9*4]
+    gp_launch64 rmsnorm_bwd, [seq], 1, 256, [gt_va_q_raw], [gt_va_d_q], r10, [gt_va_d_q]
+    mov r10d,[r13+10*4]
+    gp_launch64 rmsnorm_bwd, [seq], 1, 256, [gt_va_k_raw], [gt_va_d_k], r10, [gt_va_d_k]
     gt_call_lora_bwd [gt_va_normed0], [gt_va_d_q], [gt_va_d_normed], 0, [seq], 0
     gt_call_lora_bwd [gt_va_normed0], [gt_va_d_k], [gt_va_d_normed], 1, [seq], 1
     gt_call_lora_bwd [gt_va_normed0], [gt_va_d_v], [gt_va_d_normed], 2, [seq], 1
     cmp dword [gt_arg_need_dx],0
     je .done
-    mov r8d,[gt_va_mod]
-    add r8d,GT_DIM * 4
-    gp_launch layernorm_adaln_bwd, [seq], 1, 256, [gt_arg_x_in], [gt_va_d_normed], r8d, [gt_va_d_x], [gt_va_d_x], 1, 1
+    mov r8,[gt_va_mod]
+    add r8,GT_DIM * 4
+    gp_launch64 layernorm_adaln_bwd, [seq], 1, 256, [gt_arg_x_in], [gt_va_d_normed], r8, [gt_va_d_x], [gt_va_d_x], 1, 1
 .done:
     pop r13
     pop rbp
@@ -1962,11 +1993,17 @@ gp104_train_run:
     lea rdi,[qmd]
     mov ecx,768 / 4
     rep movsd
-    mov dword [gp_put],1
     mov dword [gt_step_idx],0
     movsd xmm0,[gt_one_d]
     movsd [gt_b1_pow],xmm0
     movsd [gt_b2_pow],xmm0
+
+    mov rax,GT_ARENA_LIMIT
+    cmp rax,[gp_va_limit]
+    jbe .lim_set
+    mov rax,[gp_va_limit]
+.lim_set:
+    mov [gt_arena_limit],rax
 
     call gt_upload_weights
     jnc .weights_ok
@@ -1978,8 +2015,14 @@ gp104_train_run:
     line 'TRAIN_ARENA_OVERFLOW'
     ret
 .arena_ok:
-    show 'TRAIN_ARENA_BASE=',[gt_arena_base]
-    show 'TRAIN_ARENA_END=',[gt_arena_end]
+    say 'TRAIN_ARENA_BASE='
+    mov rax,[gt_arena_base]
+    call hex16
+    call newline
+    say 'TRAIN_ARENA_END='
+    mov rax,[gt_arena_end]
+    call hex16
+    call newline
     line 'TRAIN_WEIGHTS_OK'
 
     call gt_upload_tables
@@ -1995,7 +2038,7 @@ gp104_train_run:
     mov rdi,[d_scratch]
     mov ecx,[latent_count]
     call gt_fill_normal
-    mov edi,[gt_va_eps]
+    mov rdi,[gt_va_eps]
     mov rsi,[d_scratch]
     mov ecx,[latent_count]
     shl ecx,2
@@ -2035,7 +2078,7 @@ gp104_train_run:
     mov rsi,[gt_dat_ptr]
     add rsi,64
     add rsi,rax
-    mov edi,[gt_va_x0_f16]
+    mov rdi,[gt_va_x0_f16]
     mov ecx,[latent_count]
     shl ecx,1
     call gp104_ce_h2d
@@ -2043,7 +2086,7 @@ gp104_train_run:
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch f16_to_f32, [gt_tmp_gx], 1, 256, [gt_va_x0_f16], [gt_va_x0], [latent_count]
+    gp_launch64 f16_to_f32, [gt_tmp_gx], 1, 256, [gt_va_x0_f16], [gt_va_x0], [latent_count]
 
     ; Pick t and eps
     cmp dword [gt_fixed_t_e6],0
@@ -2056,7 +2099,7 @@ gp104_train_run:
     mov rdi,[d_scratch]
     mov ecx,[latent_count]
     call gt_fill_normal
-    mov edi,[gt_va_eps]
+    mov rdi,[gt_va_eps]
     mov rsi,[d_scratch]
     mov ecx,[latent_count]
     shl ecx,2
@@ -2071,36 +2114,44 @@ gp104_train_run:
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch flow_xt, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_xt], [latent_count], [gt_cur_t_f]
+    gp_launch64 flow_xt, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_xt], [latent_count], [gt_cur_t_f]
 
     ; Patchify + patch_embed + time_embed
-    gp_launch patchify, [seq], 1, 64, [gt_va_xt], [gt_va_patches], [gt_va_gather], 0
+    gp_launch64 patchify, [seq], 1, 64, [gt_va_xt], [gt_va_patches], [gt_va_gather], 0
     lea r13,[d_weights]
-    gp_launch linear, GT_DIM, [seq], 32, [gt_va_patches], [r13+0*4], [r13+1*4], [gt_va_x], 64, GT_DIM
-    gp_launch time_embed, 1, 1, 128, [gt_va_freq], [gt_va_t_tmp], [gt_cur_t1000_f]
-    gp_launch linear, GT_DIM, 1, 32, [gt_va_t_tmp], [r13+6*4], [r13+7*4], [gt_va_q], 256, GT_DIM
-    gp_launch silu_mul, GT_DIM/256, 1, 256, [gt_va_q], [gt_va_q], 0
-    gp_launch linear, GT_DIM, 1, 32, [gt_va_q], [r13+8*4], [r13+9*4], [gt_va_embed], GT_DIM, GT_DIM
-    gp_launch silu_mul, GT_DIM/256, 1, 256, [gt_va_embed], [gt_va_q], 0
-    gp_launch linear, 6*GT_DIM, 1, 32, [gt_va_q], [r13+10*4], [r13+11*4], [gt_va_proj], GT_DIM, 6*GT_DIM
+    mov r8d,[r13+0*4]
+    mov r9d,[r13+1*4]
+    gp_launch64 linear, GT_DIM, [seq], 32, [gt_va_patches], r8, r9, [gt_va_x], 64, GT_DIM
+    gp_launch64 time_embed, 1, 1, 128, [gt_va_freq], [gt_va_t_tmp], [gt_cur_t1000_f]
+    mov r8d,[r13+6*4]
+    mov r9d,[r13+7*4]
+    gp_launch64 linear, GT_DIM, 1, 32, [gt_va_t_tmp], r8, r9, [gt_va_q], 256, GT_DIM
+    gp_launch64 silu_mul, GT_DIM/256, 1, 256, [gt_va_q], [gt_va_q], 0
+    mov r8d,[r13+8*4]
+    mov r9d,[r13+9*4]
+    gp_launch64 linear, GT_DIM, 1, 32, [gt_va_q], r8, r9, [gt_va_embed], GT_DIM, GT_DIM
+    gp_launch64 silu_mul, GT_DIM/256, 1, 256, [gt_va_embed], [gt_va_q], 0
+    mov r8d,[r13+10*4]
+    mov r9d,[r13+11*4]
+    gp_launch64 linear, 6*GT_DIM, 1, 32, [gt_va_q], r8, r9, [gt_va_proj], GT_DIM, 6*GT_DIM
 
     ; Forward 30 layers, saving FP16 block input checkpoints
     xor ebx,ebx
 .fwd_l:
     mov eax,[gt_seq_d]
-    imul eax,ebx
-    shl eax,1
-    add eax,[gt_va_ckpt]
-    mov r8d,eax
+    imul rax,rbx
+    shl rax,1
+    add rax,[gt_va_ckpt]
+    mov r8,rax
     mov eax,[gt_seq_d]
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_x], r8d, [gt_seq_d]
+    gp_launch64 f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_x], r8, [gt_seq_d]
     mov [gt_arg_layer],ebx
-    mov eax,[gt_va_x]
-    mov [gt_arg_x_in],eax
-    mov [gt_arg_x_out],eax
+    mov rax,[gt_va_x]
+    mov [gt_arg_x_in],rax
+    mov [gt_arg_x_out],rax
     call gt_block_forward
     inc ebx
     cmp ebx,GT_LAYERS
@@ -2108,50 +2159,53 @@ gp104_train_run:
 
     ; Head forward
     lea r13,[d_weights]
-    gp_launch gate_add, GT_DIM/256, 1, 256, [gt_va_embed], [r13+12*4], [gt_va_ones], [gt_va_head_mod]
-    mov r8d,[r13+12*4]
-    add r8d,GT_DIM * 4
-    mov r9d,[gt_va_head_mod]
-    add r9d,GT_DIM * 4
-    gp_launch gate_add, GT_DIM/256, 1, 256, [gt_va_embed], r8d, [gt_va_ones], r9d
-    gp_launch rmsnorm_mod, [seq], 1, 256, [gt_va_x], [gt_va_normed0], r9d, [gt_va_head_mod], 0, 1
-    gp_launch linear, 64, [seq], 32, [gt_va_normed0], [r13+13*4], [r13+14*4], [gt_va_patches], GT_DIM, 64
-    gp_launch patchify, [seq], 1, 64, [gt_va_patches], [gt_va_vel], [gt_va_scatter], 1
+    mov r10d,[r13+12*4]
+    gp_launch64 gate_add, GT_DIM/256, 1, 256, [gt_va_embed], r10, [gt_va_ones], [gt_va_head_mod]
+    lea r8,[r10+GT_DIM*4]
+    mov r9,[gt_va_head_mod]
+    add r9,GT_DIM * 4
+    gp_launch64 gate_add, GT_DIM/256, 1, 256, [gt_va_embed], r8, [gt_va_ones], r9
+    gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_x], [gt_va_normed0], r9, [gt_va_head_mod], 0, 1
+    mov r10d,[r13+13*4]
+    mov r11d,[r13+14*4]
+    gp_launch64 linear, 64, [seq], 32, [gt_va_normed0], r10, r11, [gt_va_patches], GT_DIM, 64
+    gp_launch64 patchify, [seq], 1, 64, [gt_va_patches], [gt_va_vel], [gt_va_scatter], 1
 
     ; Flow matching loss + d_vel + head backward
     mov eax,[latent_count]
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch flow_loss_bwd, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_vel], [gt_va_d_vel], [gt_va_partials], [latent_count]
-    gp_launch grad_norm_final, 1, 1, 256, [gt_va_partials], [gt_va_scalar], [gt_loss_blocks], 0
-    gp_launch patchify, [seq], 1, 64, [gt_va_d_vel], [gt_va_patches], [gt_va_scatter], 0
+    gp_launch64 flow_loss_bwd, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_vel], [gt_va_d_vel], [gt_va_partials], [latent_count]
+    gp_launch64 grad_norm_final, 1, 1, 256, [gt_va_partials], [gt_va_scalar], [gt_loss_blocks], 0
+    gp_launch64 patchify, [seq], 1, 64, [gt_va_d_vel], [gt_va_patches], [gt_va_scatter], 0
     mov eax,[seq]
     add eax,15
     shr eax,4
     mov [gt_tmp_gy],eax
     lea r13,[d_weights]
-    gp_launch gemm_fp32_nn, GT_DIM/16, [gt_tmp_gy], 256, [gt_va_patches], [r13+13*4], [gt_va_d_normed], [seq], GT_DIM, 64, __float32__(1.0), 0
-    mov r8d,[gt_va_head_mod]
-    add r8d,GT_DIM * 4
-    gp_launch layernorm_adaln_bwd, [seq], 1, 256, [gt_va_x], [gt_va_d_normed], r8d, [gt_va_d_x], 0, 1, 0
+    mov r10d,[r13+13*4]
+    gp_launch64 gemm_fp32_nn, GT_DIM/16, [gt_tmp_gy], 256, [gt_va_patches], r10, [gt_va_d_normed], [seq], GT_DIM, 64, __float32__(1.0), 0
+    mov r8,[gt_va_head_mod]
+    add r8,GT_DIM * 4
+    gp_launch64 layernorm_adaln_bwd, [seq], 1, 256, [gt_va_x], [gt_va_d_normed], r8, [gt_va_d_x], 0, 1, 0
 
     ; Backward 30 layers (rematerializing from FP16 checkpoints)
     mov ebx,GT_LAYERS - 1
 .bwd_l:
     mov eax,[gt_seq_d]
-    imul eax,ebx
-    shl eax,1
-    add eax,[gt_va_ckpt]
-    mov r8d,eax
+    imul rax,rbx
+    shl rax,1
+    add rax,[gt_va_ckpt]
+    mov r8,rax
     mov eax,[gt_seq_d]
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch f16_to_f32, [gt_tmp_gx], 1, 256, r8d, [gt_va_x], [gt_seq_d]
+    gp_launch64 f16_to_f32, [gt_tmp_gx], 1, 256, r8, [gt_va_x], [gt_seq_d]
     mov [gt_arg_layer],ebx
-    mov eax,[gt_va_x]
-    mov [gt_arg_x_in],eax
+    mov rax,[gt_va_x]
+    mov [gt_arg_x_in],rax
     test ebx,ebx
     setnz al
     movzx eax,al
@@ -2161,14 +2215,14 @@ gp104_train_run:
     jns .bwd_l
 
     ; Global L2 grad norm (two-stage zero-atomic reduction)
-    gp_launch grad_norm_part, 256, 1, 256, [gt_va_grad], [gt_va_partials], [gt_n_params]
-    mov r8d,[gt_va_scalar]
-    add r8d,4
-    gp_launch grad_norm_final, 1, 1, 256, [gt_va_partials], r8d, 256, 1
+    gp_launch64 grad_norm_part, 256, 1, 256, [gt_va_grad], [gt_va_partials], [gt_n_params]
+    mov r8,[gt_va_scalar]
+    add r8,4
+    gp_launch64 grad_norm_final, 1, 1, 256, [gt_va_partials], r8, 256, 1
 
     ; Read [loss, gnorm] from GPU
     lea rdi,[gt_stats_host]
-    mov esi,[gt_va_scalar]
+    mov rsi,[gt_va_scalar]
     mov ecx,8
     call gp104_ce_d2h
 
@@ -2225,7 +2279,7 @@ gp104_train_run:
     mov eax,1024
 .adam_grid:
     mov [gt_tmp_gx],eax
-    gp_launch adamw, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_va_m], [gt_va_v], 0, [gt_n_params], [gt_lr_f], [gt_wd_f], [gt_clip_scale], [gt_b1_f], [gt_b2_f], [gt_c1_f], [gt_c2_f], [gt_eps_f]
+    gp_launch64 adamw, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_va_m], [gt_va_v], 0, [gt_n_params], [gt_lr_f], [gt_wd_f], [gt_clip_scale], [gt_b1_f], [gt_b2_f], [gt_c1_f], [gt_c2_f], [gt_eps_f]
 
     ; Log step metrics: TRAIN_STEP=k LOSS_E6=... GNORM_E6=... TRAIN_STEP_MS=...
     inc dword [gt_step_idx]
@@ -2259,7 +2313,7 @@ gp104_train_run:
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
-    gp_launch f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_n_params]
+    gp_launch64 f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_n_params]
     call gr_idle
     jc gp_dispatch_error
 
@@ -2269,7 +2323,7 @@ gp104_train_run:
     mov rbx,rax
     mov rdi,[gt_out_ptr]
     add rdi,rbx
-    mov esi,[gt_va_grad]
+    mov rsi,[gt_va_grad]
     mov ecx,[gt_n_params]
     shl ecx,1                   ; FP16 weight bytes
     push rcx

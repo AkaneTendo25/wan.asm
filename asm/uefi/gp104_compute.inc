@@ -1,6 +1,13 @@
-; Host buffers use the probe's coherent small pages. VA 0x20000 is in the
-; first VRAM large page, outside RAMFC and the WPR pair.
-VA_CODE equ 0x20000
+; Host buffers use the probe's coherent small pages. VA 0x40000 is in the
+; first VRAM large page, above RAMFC (0x10000) and ACR_INST (0x30000) and below VA_USER (0x200000).
+%ifndef GP104_VA64
+%ifdef GP104_UNIFIED
+%define GP104_VA64
+%elifdef GP104_VA64_PROBE
+%define GP104_VA64
+%endif
+%endif
+VA_CODE equ 0x40000
 VA_QMD equ VA_SRC+0x10000
 VA_CB equ VA_QMD+0x100
 VA_A equ VA_SRC+0x14000
@@ -14,6 +21,11 @@ align 256, db 0
 %endif
 %include "gpu/sm61_kernels.asm"
 vec_end:
+%ifdef VA_USER
+%if (vec_end - vec_add_sm61) > (VA_USER - VA_CODE)
+    %error SASS kernel blob exceeds VA_CODE..VA_USER aperture
+%endif
+%endif
 align 256, db 0
 ; NVIDIA open-gpu-doc classes/compute/clc1c0qmd.h QMDV02_01
 vec_qmd:
@@ -159,7 +171,19 @@ dispatch_vec:
     test ebx,ebx
     jnz .failed
     line 'SM61_COMPUTE_VEC_ADD_OK'
+%ifdef GP104_VA64
+    mov [dispatch_rsp],rsp
+    lea rsi,[vec_qmd]
+    lea rdi,[qmd]
+    mov ecx,768/4
+    rep movsd
+    mov dword [gp_put],1
+    call gp104_va64_selftest
+    jc .failed
+%endif
 %ifdef GP104_UNIFIED
+    cmp byte [gp_vae_mode],0
+    jne gp104_vae_run
     cmp byte [gp_train_mode],0
     jne gp104_train_run
     jmp gp104_dit_run
@@ -167,7 +191,7 @@ dispatch_vec:
     ret
 %endif
 
-%ifdef GP104_UNIFIED
+%ifdef GP104_VA64
 ; One outstanding GPFIFO entry. PB and QMD may only be reused after the
 ; engine's sysmem release. The compute probe left GP_PUT at 1 on this same GR/CE runlist.
 section .bss
@@ -266,12 +290,75 @@ gp104_pack_qmd:
     call gp104_launch_qmd
 %endmacro
 
+; 64-bit full 3D grid/block launch ABI supporting up to 24 64-bit arguments in cbuf[0x140..0x1FF].
+; Every argument must be a 64-bit operand (qword [mem], r64 != rax, or immediate).
+%macro gp_launch_3d64 7-31
+    %if (%0 - 7) > 24
+        %error gp_launch_3d64 exceeds 24 QMD ABI arguments
+    %endif
+    mov eax,%2
+    mov [cbuf+20],eax
+    mov eax,%3
+    mov [cbuf+24],eax
+    mov eax,%4
+    mov [cbuf+28],eax
+    mov eax,%5
+    mov [cbuf+8],eax
+    mov eax,%6
+    mov [cbuf+12],eax
+    mov eax,%7
+    mov [cbuf+16],eax
+    %rotate 7
+    %assign argno 0
+    %rep %0-7
+        mov rax,%1
+        mov [cbuf+0x140+8*argno],rax
+        %rotate 1
+        %assign argno argno+1
+    %endrep
+    mov eax,%1 %+ _sm61-vec_add_sm61
+    mov edx,%1 %+ _sm61_regs
+    mov ecx,%1 %+ _sm61_shared
+    call gp104_launch_qmd
+%endmacro
+
+; 64-bit 2D grid / 1D block convenience wrapper (resets grid.z=block.y=block.z=1, up to 24 64-bit args).
+%macro gp_launch64 4-28
+    %if (%0 - 4) > 24
+        %error gp_launch64 exceeds 24 QMD ABI arguments
+    %endif
+    mov eax,%2
+    mov [cbuf+20],eax
+    mov eax,%3
+    mov [cbuf+24],eax
+    mov dword [cbuf+28],1
+    mov eax,%4
+    mov [cbuf+8],eax
+    mov dword [cbuf+12],1
+    mov dword [cbuf+16],1
+    %rotate 4
+    %assign argno 0
+    %rep %0-4
+        mov rax,%1
+        mov [cbuf+0x140+8*argno],rax
+        %rotate 1
+        %assign argno argno+1
+    %endrep
+    mov eax,%1 %+ _sm61-vec_add_sm61
+    mov edx,%1 %+ _sm61_regs
+    mov ecx,%1 %+ _sm61_shared
+    call gp104_launch_qmd
+%endmacro
+
 %ifndef GP104_LAYOUT_ONLY
 section .bss
 gp_put: resd 1
 dispatch_rsp: resq 1
 dispatch_id: resd 1
 dispatch_t0: resq 1
+va64_a: resq 1
+va64_b: resq 1
+va64_c: resq 1
 section .data
 bulk_pb:
     dd INC4(0,1),0xc1b5
@@ -281,17 +368,17 @@ bulk_pb:
     dd INC4(0x300,1),0x18e
 bulk_end:
 section .text
-; edi=VRAM VA, rsi=host, ecx=bytes. Keep SRC's low half for HS,
+; rdi=VRAM VA (64-bit), rsi=host, ecx=bytes. Keep SRC's low half for HS,
 ; FECS patch list and descriptors even during the biggest transfer.
 gp104_ce_h2d:
     xor r8d,r8d
     jmp gp104_copy
-; rdi=host, esi=VRAM VA, ecx=bytes
+; rdi=host, rsi=VRAM VA (64-bit), ecx=bytes
 gp104_ce_d2h:
     xchg rdi,rsi
     mov r8d,1
 gp104_copy:
-    mov r9d,edi
+    mov r9,rdi
     mov r10,rsi
     mov r11d,ecx
 .chunk:
@@ -302,17 +389,23 @@ gp104_copy:
     cmovb edx,r11d
     mov [bulk_pb+12*4],edx
     mov [dispatch_id],r9d
+    mov rax,r9
+    shr rax,32
     test r8d,r8d
     jnz .read
     mov rsi,r10
     lea rdi,[r14+SRC+0x800000]
     mov ecx,edx
     rep movsb
+    mov dword [bulk_pb+3*4],0
     mov dword [bulk_pb+4*4],VA_SRC+0x800000
+    mov [bulk_pb+5*4],eax
     mov [bulk_pb+6*4],r9d
     jmp .send
 .read:
+    mov [bulk_pb+3*4],eax
     mov [bulk_pb+4*4],r9d
+    mov dword [bulk_pb+5*4],0
     mov dword [bulk_pb+6*4],VA_DST
 .send:
     lea rsi,[bulk_pb]
@@ -325,11 +418,165 @@ gp104_copy:
     mov ecx,edx
     rep movsb
 .next:
-    add r9d,edx
+    add r9,rdx
     add r10,rdx
     sub r11d,edx
     jmp .chunk
 .done:
+    ret
+
+; rdi=dst VRAM VA (64-bit), rsi=src VRAM VA (64-bit), rcx=bytes (64-bit, non-overlapping).
+gp104_ce_d2d:
+    mov r9,rdi
+    mov r10,rsi
+    mov r11,rcx
+.chunk:
+    test r11,r11
+    jz .done
+    mov edx,0x1000000           ; 16 MiB per CE launch
+    cmp r11,rdx
+    cmovb rdx,r11
+    mov [bulk_pb+12*4],edx
+    mov [dispatch_id],r9d
+    mov rax,r10
+    shr rax,32
+    mov [bulk_pb+3*4],eax
+    mov [bulk_pb+4*4],r10d
+    mov rax,r9
+    shr rax,32
+    mov [bulk_pb+5*4],eax
+    mov [bulk_pb+6*4],r9d
+    lea rsi,[bulk_pb]
+    mov ecx,(bulk_end-bulk_pb)/4
+    call gp_submit
+    add r9,rdx
+    add r10,rdx
+    sub r11,rdx
+    jmp .chunk
+.done:
+    ret
+
+; Self-test 64-bit GMMU (PD1[1..13]), CE 64-bit OFFSET_IN/OUT_UPPER, and gp_launch64
+; above the 4 GiB boundary at 0x1_0000_0000 (4.0 GiB) and 0x1_B000_0000 (6.75 GiB).
+gp104_va64_selftest:
+    mov rax,0x10000c000
+    cmp [gp_va_limit],rax
+    jb .skip
+    push rbx
+    mov rbx,0x100000000
+    call .probe_at
+    jc .fail
+    mov rax,0x1b000c000
+    cmp [gp_va_limit],rax
+    jb .ok
+    mov rbx,0x1b0000000
+    call .probe_at
+    jc .fail
+    ; Non-aliasing check: write distinct sentinels to 0x1_B000_8000 (PD1[13]) and
+    ; 0xB000_8000 (PD1[5], matching low 32 bits to catch bit-32 truncation), then verify
+    ; all three addresses (PD1[13], PD1[5], PD1[8]) retain independent data.
+    lea rdi,[r14+C_HOST]
+    mov eax,0x5a5a5a5a
+    mov ecx,4096
+    rep stosd
+    mov rdi,0x1b0008000
+    lea rsi,[r14+C_HOST]
+    mov ecx,16384
+    call gp104_ce_h2d
+    lea rdi,[r14+C_HOST]
+    mov eax,0xa5a5a5a5
+    mov ecx,4096
+    rep stosd
+    mov rdi,0xb0008000
+    lea rsi,[r14+C_HOST]
+    mov ecx,16384
+    call gp104_ce_h2d
+    mov rbx,0x1b0008000
+    lea rdi,[r14+C_HOST]
+    mov rsi,rbx
+    mov ecx,16384
+    call gp104_ce_d2h
+    lea rdi,[r14+C_HOST]
+    mov eax,0x5a5a5a5a
+    mov ecx,4096
+    repe scasd
+    jne .alias_sentinel_fail
+    mov rbx,0xb0008000
+    lea rdi,[r14+C_HOST]
+    mov rsi,rbx
+    mov ecx,16384
+    call gp104_ce_d2h
+    lea rdi,[r14+C_HOST]
+    mov eax,0xa5a5a5a5
+    mov ecx,4096
+    repe scasd
+    jne .alias_sentinel_fail
+    mov rbx,0x100008000
+    lea rdi,[r14+C_HOST]
+    mov rsi,rbx
+    mov ecx,16384
+    call gp104_ce_d2h
+    call check_vec
+    test eax,eax
+    jnz .alias_vec_fail
+.ok:
+    line 'VA64_PROBE_OK'
+    pop rbx
+.skip:
+    clc
+    ret
+.alias_sentinel_fail:
+    mov eax,1
+.alias_vec_fail:
+    call .probe_bad
+.fail:
+    pop rbx
+    stc
+    ret
+.probe_at:
+    mov [va64_a],rbx
+    lea rax,[rbx+0x4000]
+    mov [va64_b],rax
+    lea rax,[rbx+0x8000]
+    mov [va64_c],rax
+    lea rdi,[r14+C_HOST]
+    mov eax,0xdeadbeef
+    mov ecx,4096
+    rep stosd
+    mov rdi,[va64_a]
+    lea rsi,[r14+A_HOST]
+    mov ecx,16384
+    call gp104_ce_h2d
+    mov rdi,[va64_b]
+    lea rsi,[r14+B_HOST]
+    mov ecx,16384
+    call gp104_ce_h2d
+    mov rdi,[va64_c]
+    lea rsi,[r14+C_HOST]
+    mov ecx,16384
+    call gp104_ce_h2d
+    gp_launch64 vec_add,16,1,256,[va64_a],[va64_b],[va64_c],4096
+    lea rdi,[r14+C_HOST]
+    mov eax,0xbadc0de5
+    mov ecx,4096
+    rep stosd
+    lea rdi,[r14+C_HOST]
+    mov rsi,[va64_c]
+    mov ecx,16384
+    call gp104_ce_d2h
+    call check_vec
+    test eax,eax
+    jnz .probe_bad
+    clc
+    ret
+.probe_bad:
+    say 'VA64_MISMATCH='
+    call decimal
+    say ' BASE='
+    mov rax,rbx
+    call hex16
+    call newline
+    stc
     ret
 
 gp104_launch_qmd:
@@ -359,7 +606,7 @@ gp_submit:
     or rax,rdx
     mov [dispatch_t0],rax
     pop rdx
-    mov rcx,4000000000
+    mov rcx,16000000000
 .wait:
     pause
     cmp dword [r14+SEM+64],0xc1c0beef
@@ -369,11 +616,12 @@ gp_submit:
     mov eax,[r15+0x259c]
     or eax,[r15+0x400108]
     jnz gp_dispatch_error
+%ifdef GP104_UNIFIED
     mov rax,[tsc_ms]
     test rax,rax
     jz .again
     push rdx
-    imul rax,60000
+    imul rax,120000
     mov rdi,rax
     rdtsc
     shl rdx,32
@@ -382,6 +630,7 @@ gp_submit:
     pop rdx
     cmp rax,rdi
     jae gp_dispatch_error
+%endif
 .again:
     dec rcx
     jnz .wait
@@ -395,7 +644,10 @@ gp_dispatch_error:
     show 'GP_PUT=',[gp_put]
     show 'GP_GET=',[r14+USERD+0x88]
     jmp dispatch_vec.failed
+%ifdef GP104_UNIFIED
 %include "uefi/gp104_dit.inc"
 %include "uefi/gp104_train.inc"
+%include "uefi/gp104_vae.inc"
+%endif
 %endif
 %endif

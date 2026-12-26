@@ -151,18 +151,18 @@ def max_register_used(code: bytes) -> int:
             touch(a, 1)
         elif top16 == 0xF0C8:  # S2R
             touch(d)
-        elif top16 in (0x4C98, 0x3898) or top12 == 0x010:  # MOV cbuf/imm, MOV32I
+        elif top16 in (0x4C98, 0x3898, 0x3998) or top12 == 0x010:  # MOV cbuf/imm, MOV32I
             touch(d)
         elif top16 in (0x5C98, 0x5C90):  # MOV reg, RRO
             touch(d)
             touch(b)
-        elif top16 in (0x3848, 0x3828, 0x3840, 0x4C10, 0x5080, 0xEF17) or top12 in (0x1C0, 0x1C1):
+        elif top16 in (0x3848, 0x3828, 0x3829, 0x3840, 0x3940, 0x4C10, 0x5080, 0xEF17) or top12 in (0x1C0, 0x1C1):
             touch(d)
             touch(a)
-        elif (top16 & 0xFFF1) == 0x5B61 or (top16 & 0xFFF0) == 0x5BB0:  # ISETP / FSETP (d holds predicate)
+        elif (top16 & 0xFFF0) == 0x5B60 or (top16 & 0xFFF0) == 0x5BB0:  # ISETP / FSETP (d holds predicate)
             touch(a)
             touch(b)
-        elif top16 in (0x5C40, 0x5C10, 0x5C18, 0x5C21, 0x5CA0, 0x5C68, 0x5C58, 0x5C60):
+        elif top16 in (0x5C40, 0x5C10, 0x5C11, 0x5C18, 0x5C21, 0x5CA0, 0x5C68, 0x5C58, 0x5C60):
             touch(d)
             touch(a)
             touch(b)

@@ -402,10 +402,123 @@ gp_try_dit:
     xor eax,eax
     ret
 
-; Fixed four-step DiT autotest preset. If \TRAIN.DAT is present, switch to bare-metal LoRA training.
+; Interactive GOP OS-free 3D WAN_VAE acceleration on GP104.
+; Inputs: rdi=wan_vae_ptr, rsi=wan_vae_size, rdx=latent, ecx=H0, r8=rgb, r9d=W0, r10d=T.
+; Returns eax=1 if decoded on GP104, eax=0 to fall back to CPU AVX2.
+gp_try_vae:
+    cmp byte [fw_ready],1
+    jne .cpu
+    test rdi,rdi
+    jz .cpu
+    push rbx
+    push rbp
+    mov [gv_wbin_ptr],rdi
+    mov [gv_wbin_size],rsi
+    mov [gv_lat_ptr],rdx
+    mov [gv_rgb_ptr],r8
+    mov eax,ecx
+    mov [gv_h0],rax
+    mov eax,r9d
+    mov [gv_w0],rax
+    mov eax,r10d
+    mov [gv_t],rax
+    ; Validate WBIN header
+    mov rsi,rdi
+    mov rcx,[gv_wbin_size]
+    call gv_validate_wbin
+    test eax,eax
+    jnz .fallback
+    ; Compute derived sizes with overflow and 32-bit CE byte-count checks
+    mov rax,[gv_h0]
+    test rax,rax
+    jz .fallback
+    mov rdx,[gv_w0]
+    test rdx,rdx
+    jz .fallback
+    mul rdx
+    test rdx,rdx
+    jnz .fallback
+    mov [gv_hw0],rax
+    mov rcx,[gv_t]
+    test rcx,rcx
+    jz .fallback
+    mov rdx,rax
+    imul rdx,rcx
+    jo .fallback
+    cmp rdx,0x03ffffff
+    ja .fallback
+    shl rdx,6                   ; 16 * T * hw0 * 4 (<= 0xffffffff)
+    mov [gv_lat_size],rdx
+    cmp rcx,0x1fffffff
+    ja .fallback
+    shl rcx,2
+    sub rcx,3
+    jle .fallback
+    mov [gv_out_frames],rcx
+    imul rcx,rax
+    jo .fallback
+    imul rcx,768
+    jo .fallback
+    mov r11,0xffffffff
+    cmp rcx,r11
+    ja .fallback
+    mov [gv_rgb_size],rcx
+    mov esi,GV_SCRATCH_BYTES
+    mov r11,-2
+    call take_pages
+    test rax,rax
+    jz .fallback
+    mov [gv_scratch],rax
+    mov byte [gp_vae_mode],1
+    mov byte [gv_ok],0
+    mov byte [gr_running],0
+    mov rax,[arena]
+    lea rdi,[rax+PD3]
+    mov ecx,(0x70000-PD3)/8
+    xor eax,eax
+    rep stosq
+    lea rdi,[hud_gp104_vae]
+    mov esi,0x00C084FC
+    call gop_status_line
+    call prepare_dma
+    call probe_gpu
+    call cleanup_gpu
+    mov byte [gp_vae_mode],0
+    mov rdi,[gv_scratch]
+    mov esi,GV_SCRATCH_BYTES
+    call deallocate
+    cmp byte [gv_ok],1
+    je .done
+    cmp byte [screen_off],0
+    je .fallback
+    jmp fatal
+.done:
+    pop rbp
+    pop rbx
+    mov eax,1
+    ret
+.fallback:
+    pop rbp
+    pop rbx
+.cpu:
+    xor eax,eax
+    ret
+
+; Fixed four-step DiT autotest preset.
+; Priority: \TRAIN.DAT -> bare-metal LoRA training; \VAE_RUN.ARM -> bare-metal 3D WAN_VAE; else DiT.
 gp_load_auto:
     sub rsp,40
     lea r8,[gt_dat_name]
+    mov r9d,1
+    call open_file
+    test rax,rax
+    jnz .check_vae
+    mov rcx,[file]
+    call [rcx+16]
+    add rsp,40
+    jmp gp_load_train
+.check_vae:
+    lea r8,[gv_arm_name]
     mov r9d,1
     call open_file
     test rax,rax
@@ -413,7 +526,7 @@ gp_load_auto:
     mov rcx,[file]
     call [rcx+16]
     add rsp,40
-    jmp gp_load_train
+    jmp gp_load_vae
 .dit_auto:
     mov qword [wbin_ptr],-1
     xor ecx,ecx

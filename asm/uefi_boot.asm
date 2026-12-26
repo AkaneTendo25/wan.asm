@@ -34,6 +34,39 @@ gp_or_cpu:
 .ok:
     restore
 
+gp_or_cpu_vae:
+    save
+    cmp qword [wan_vae_ptr],0
+    je .cpu
+    mov rax,[fb_base]
+    mov [gp_gop_base],rax
+    add rax,[fb_size]
+    mov [fb_end],rax
+    mov rdi,[wan_vae_ptr]
+    mov rsi,[wan_vae_size]
+    mov rdx,[latent]
+    mov ecx,[height]
+    mov r8,[rgb]
+    mov r9d,[pixels_w]
+    mov r10d,[frames]
+    call gp_try_vae
+    test eax,eax
+    jnz .ok
+.cpu:
+    mov rdi,[taehv_ptr]
+    mov rsi,[taehv_size]
+    cmp qword [wan_vae_ptr],0
+    cmovne rdi,[wan_vae_ptr]
+    cmovne rsi,[wan_vae_size]
+    mov rdx,[latent]
+    mov ecx,[height]
+    mov r8,[rgb]
+    mov r9d,[pixels_w]
+    mov r10d,[frames]
+    call decode_impl
+.ok:
+    restore
+
 %define GP104_UNIFIED
 %unmacro say 1
 %unmacro restore 0

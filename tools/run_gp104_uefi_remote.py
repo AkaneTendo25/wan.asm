@@ -62,8 +62,8 @@ def transfer(args, source, destination, timeout=60):
 def stage_train_inputs(args):
     """Disarm stale ARM, stage TRAIN.DAT / TRAIN.CFG onto USB root, and remove stale LORA_OUT.ST."""
     disarm = (
-        f"if (Test-Path -LiteralPath '{args.drive}:\\GP104.ARM' -PathType Leaf) "
-        f"{{ Remove-Item -LiteralPath '{args.drive}:\\GP104.ARM' }}"
+        f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\VAE_RUN.ARM') {{ "
+        f"if (Test-Path -LiteralPath $f -PathType Leaf) {{ Remove-Item -LiteralPath $f }} }}"
     )
     remote(args, args.check + disarm)
     if args.train_dat:
@@ -96,13 +96,39 @@ def stage_train_inputs(args):
 
 
 def clean_dit_inputs(args):
-    """Remove stale TRAIN.DAT / TRAIN.CFG / GPU_LAT.F32 so gp_load_auto selects DiT mode."""
+    """Remove stale TRAIN.DAT / TRAIN.CFG / VAE_RUN.ARM / GPU_LAT.F32 so gp_load_auto selects DiT mode."""
     lines = [
-        f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\TRAIN.DAT','{args.drive}:\\TRAIN.CFG','{args.drive}:\\GPU_LAT.F32') {{",
+        f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\TRAIN.DAT','{args.drive}:\\TRAIN.CFG','{args.drive}:\\VAE_RUN.ARM','{args.drive}:\\GPU_LAT.F32') {{",
         "    if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f }",
         "}",
     ]
     remote(args, args.check + "\n".join(lines))
+
+
+def stage_vae_inputs(args):
+    """Stage \VAE_RUN.ARM and verify \WAN_VAE.WBIN + \GPU_LAT.F32 on USB root."""
+    t_dim, h_dim, w_dim = (int(x) for x in args.vae_dims.lower().split("x"))
+    lines = [
+        f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\TRAIN.DAT','{args.drive}:\\TRAIN.CFG','{args.drive}:\\GPU_RGB.F32') {{",
+        "    if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f }",
+        "}",
+    ]
+    if args.remote_vae_wbin:
+        src = args.remote_vae_wbin.replace("'", "''")
+        lines.append(f"Copy-Item -LiteralPath '{src}' -Destination '{args.drive}:\\WAN_VAE.WBIN' -Force")
+    if args.remote_latent:
+        src = args.remote_latent.replace("'", "''")
+        lines.append(f"Copy-Item -LiteralPath '{src}' -Destination '{args.drive}:\\GPU_LAT.F32' -Force")
+    b64 = base64.b64encode(f"{t_dim} {h_dim} {w_dim}\n".encode("ascii")).decode("ascii")
+    lines.append(
+        f"[IO.File]::WriteAllBytes('{args.drive}:\\VAE_RUN.ARM', [Convert]::FromBase64String('{b64}'))"
+    )
+    lines.append(
+        f"$wbin = Get-Item -LiteralPath '{args.drive}:\\WAN_VAE.WBIN'; "
+        f"$lat = Get-Item -LiteralPath '{args.drive}:\\GPU_LAT.F32'; "
+        f"Write-Output \"VAE_STAGE_OK DIMS={t_dim}x{h_dim}x{w_dim} WBIN=$($wbin.Length) LAT=$($lat.Length)\""
+    )
+    print(remote(args, args.check + "\n".join(lines)))
 
 
 def stage(args, arm, efi=EFI):
@@ -143,9 +169,9 @@ def validate(text, expect="dma"):
     markers = ("stage=PRE_GPU", "VRAM_MIB=8192", "VRAM_8192_OK", "PRAMIN_RW_OK",
                "BAR1_RW_OK", "BAR2_MMU_OK", "DMA_CE_CRC_OK",
                "Firmware BARs restored", "firmware restored")
-    if expect in ("acr", "compute", "dit", "train"):
+    if expect in ("acr", "compute", "dit", "train", "vae"):
         markers += ("GP104_FW_CRC_OK", "ACR_PASS", "PGRAPH_0xC1C0_BOUND", "Cold reset")
-    if expect in ("compute", "dit", "train"):
+    if expect in ("compute", "dit", "train", "vae"):
         markers += ("VEC_ADD_CHECKED=4096 MISMATCH=0", "SM61_COMPUTE_VEC_ADD_OK")
     if expect == "dit":
         markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
@@ -154,11 +180,15 @@ def validate(text, expect="dma"):
         markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
                     "TRAIN_INPUT_OK", "TRAIN_WEIGHTS_OK", "TRAIN_INIT_OK",
                     "TRAIN_START", "TRAIN_OK", "LORA_OUT.ST_OK")
+    if expect == "vae":
+        markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
+                    "VA64_PROBE_OK", "VAE_INPUT_OK", "VAE_WEIGHTS_OK",
+                    "VAE_START", "VAE_OK", "GPU_RGB.F32_OK")
     missing = [m for m in markers if m not in text.splitlines() and "[gp104] "+m not in text.splitlines()]
     crc = re.search(r"^CRC32_SRC=([0-9A-F]{8}) CRC32_DST=([0-9A-F]{8})$", text, re.M)
     if not crc or crc[1] != crc[2] or crc[1] != "40FC470B":
         missing.append("matching CRC32")
-    if expect in ("compute", "dit", "train"):
+    if expect in ("compute", "dit", "train", "vae"):
         sequence = ("GRCTX_SIZE=000B8B00", "FECS_BIND_OK", "FECS_GOLDEN_OK",
                     "PGRAPH_0xC1C0_BOUND", "VEC_ADD_CHECKED=4096 MISMATCH=0",
                     "SM61_COMPUTE_VEC_ADD_OK", "GR_CHANNEL_STOPPED", "ACR_UNLOAD_OK",
@@ -187,14 +217,28 @@ def validate(text, expect="dma"):
             disk_crc = re.search(r"^LORA_OUT_BYTES=([1-9]\d*) LORA_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
             if not mem_crc or not disk_crc or mem_crc[1] != disk_crc[2]:
                 missing.append("matching LORA_OUT.ST CRC32")
+        elif expect == "vae":
+            sequence = (*sequence[:6], "VA64_PROBE_OK", "VAE_WEIGHTS_OK", "VAE_START", "VAE_OK",
+                        *sequence[6:-1], "GPU_RGB.F32_OK", "Cold reset")
+            chunks = re.findall(r"^VAE_CHUNK=(\d+) VAE_CHUNK_MS=(\d+)$", text, re.M)
+            total = re.findall(r"^VAE_TOTAL_MS=([1-9]\d*)$", text, re.M)
+            if not chunks or [int(c[0]) for c in chunks] != list(range(1, len(chunks) + 1)) or len(total) != 1:
+                missing.append("sequential timed vae chunks")
+            mem_crc = re.search(r"^VAE_RGB_CRC32_MEM=([0-9A-F]{8})$", text, re.M)
+            disk_crc = re.search(r"^VAE_RGB_BYTES=([1-9]\d*) VAE_RGB_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
+            if not mem_crc or not disk_crc or mem_crc[1] != disk_crc[2]:
+                missing.append("matching GPU_RGB.F32 CRC32")
         lines = [line.removeprefix("[gp104] ") for line in text.splitlines()]
         if [line for line in lines if line in sequence] != list(sequence):
             missing.append("ordered GR dispatch and teardown")
-    if expect in ("acr", "compute", "dit", "train"):
+    if expect in ("acr", "compute", "dit", "train", "vae"):
         faults = ("GR_INCOMPLETE", "ACR_INCOMPLETE", "Runlist drain timeout", "SEC2 unload timeout")
         if expect == "train":
             faults += ("TRAIN_INPUT_ERROR", "TRAIN_WEIGHTS_ERROR", "TRAIN_ARENA_OVERFLOW",
                        "TRAIN_NONFINITE", "LORA_OUT.ST_WRITE_ERROR", "LORA_OUT.ST_CRC_MISMATCH")
+        elif expect == "vae":
+            faults += ("VAE_INPUT_ERROR", "VAE_WEIGHTS_ERROR", "VAE_ARENA_OVERFLOW",
+                       "VAE_NONFINITE", "GPU_RGB.F32_WRITE_ERROR", "GPU_RGB.F32_CRC_MISMATCH")
         if any(fault in text for fault in faults):
             missing.append("clean shutdown")
     if "VECTOR " in text or missing:
@@ -232,6 +276,37 @@ def fetch(args):
         if verify_script.is_file():
             rank = _resolve_lora_rank(args, blob)
             subprocess.run([sys.executable, str(verify_script), str(lora), "--rank", str(rank)], check=True)
+    elif expect == "vae":
+        disk_m = re.search(r"^VAE_RGB_BYTES=([1-9]\d*) VAE_RGB_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
+        expected_bytes, expected_crc = int(disk_m[1]), int(disk_m[2], 16)
+        if args.compare_rgb:
+            ref_p = args.compare_rgb.replace("'", "''")
+            cmp_py = (
+                "import math, zlib, numpy as np; "
+                f"a = np.fromfile(r'{args.drive}:\\GPU_RGB.F32', dtype=np.float32); "
+                f"b = np.fromfile(r'{ref_p}', dtype=np.float32); "
+                "assert a.size == b.size, f'size {a.size} != {b.size}'; "
+                "ca = zlib.crc32(a.tobytes()) & 0xFFFFFFFF; "
+                "cb = zlib.crc32(b.tobytes()) & 0xFFFFFFFF; "
+                "exact = bool(np.array_equal(a.view(np.uint32), b.view(np.uint32))); "
+                "diff = a.astype(np.float64) - b.astype(np.float64); "
+                "mse = float(np.mean(diff * diff)); "
+                "psnr = float('inf') if mse == 0.0 else 10.0 * math.log10(1.0 / mse); "
+                "max_abs = float(np.max(np.abs(diff))); "
+                "print(f'VAE_RGB_COMPARE bytes={a.nbytes} crc_uefi={ca:08X} crc_ref={cb:08X} exact_bitwise={exact} psnr={psnr:.2f} max_abs={max_abs:.4e}')"
+            )
+            py_exe = (args.remote_python or "python").replace("'", "''")
+            print(remote(args, f"& '{py_exe}' -c \"{cmp_py}\""))
+        if args.rgb_out:
+            args.rgb_out.parent.mkdir(parents=True, exist_ok=True)
+            transfer(args, args.volume + "GPU_RGB.F32", args.rgb_out, timeout=300)
+            blob = args.rgb_out.read_bytes()
+            if len(blob) != expected_bytes:
+                raise ValueError(f"GPU_RGB.F32 length mismatch: got {len(blob)}, expected {expected_bytes}")
+            actual_crc = zlib.crc32(blob) & 0xFFFFFFFF
+            if actual_crc != expected_crc:
+                raise ValueError(f"GPU_RGB.F32 CRC32 mismatch: got {actual_crc:08X}, expected {expected_crc:08X}")
+            print(f"GPU_RGB_VERIFIED path={args.rgb_out} bytes={len(blob)} crc32={actual_crc:08X}")
 
 
 def _resolve_lora_rank(args, blob: bytes) -> int:
@@ -268,7 +343,12 @@ def main():
     arm.add_argument("--no-arm", action="store_true")
     parser.add_argument("--efi", type=Path)
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--expect", choices=("dma", "acr", "compute", "dit", "train"), default="compute")
+    parser.add_argument("--expect", choices=("dma", "acr", "compute", "dit", "train", "vae"), default="compute")
+    parser.add_argument("--vae-dims", default="5x60x104", help="Latent TxHxW written to USB:\\VAE_RUN.ARM")
+    parser.add_argument("--remote-vae-wbin", help="Remote Windows path to copy as USB:\\WAN_VAE.WBIN")
+    parser.add_argument("--remote-latent", help="Remote Windows path to copy as USB:\\GPU_LAT.F32")
+    parser.add_argument("--compare-rgb", help="Remote reference RGB FP32 path on target host to compare against USB:\\GPU_RGB.F32")
+    parser.add_argument("--rgb-out", type=Path, help="Optional local output path for fetched USB:\\GPU_RGB.F32")
     parser.add_argument("--train-dat", type=Path, help="Local WANDAT01 file to upload as USB:\\TRAIN.DAT")
     parser.add_argument("--remote-train-dat", help="Remote Windows path on target host to copy as USB:\\TRAIN.DAT")
     parser.add_argument("--train-cfg", type=Path, help="Local ASCII TRAIN.CFG to upload as USB:\\TRAIN.CFG")
@@ -276,6 +356,7 @@ def main():
     parser.add_argument("--rank", type=int, help="Expected LoRA rank for verify_lora_comfy.py")
     parser.add_argument("--lora-out", type=Path, help="Local output path for fetched USB:\\LORA_OUT.ST")
     parser.add_argument("--remote-host", default=os.getenv("WAN_REMOTE_HOST"))
+    parser.add_argument("--remote-python", default=os.getenv("WAN_REMOTE_PYTHON", "python"))
     parser.add_argument("--ssh-key", default=os.getenv("WAN_SSH_KEY"))
     parser.add_argument("--ssh-bin", default=os.getenv("WAN_SSH_BIN"))
     parser.add_argument("--usb-drive", default=os.getenv("WAN_USB_DRIVE"))
@@ -296,14 +377,16 @@ def main():
     if args.rank is not None and not (1 <= args.rank <= 16):
         parser.error("Expected --rank in 1..16")
     if args.timeout is None:
-        args.timeout = 2400 if args.expect == "train" else (2100 if args.expect == "dit" else 360)
+        args.timeout = 2400 if args.expect == "train" else (2100 if args.expect == "dit" else (600 if args.expect == "vae" else 360))
     if args.timeout <= 0:
         parser.error("Expected positive timeout")
     if args.fetch_log:
         return fetch(args)
-    default_efi = EFI.with_name("BOOTX64.EFI") if args.expect in ("dit", "train") else EFI
+    default_efi = EFI.with_name("BOOTX64.EFI") if args.expect in ("dit", "train", "vae") else EFI
     if args.expect == "train":
         stage_train_inputs(args)
+    elif args.expect == "vae":
+        stage_vae_inputs(args)
     elif args.expect == "dit":
         clean_dit_inputs(args)
     stage(args, args.reboot or args.arm, args.efi or default_efi)

@@ -22,7 +22,7 @@
 ; immediately by default. Explicit schedules use barriers 1..5.
 %macro emit 1-3 alu,7
  %assign slot count % 3
- %assign word%[slot] (%1) | ((%3)<<16)
+ %xdefine word%[slot] ((%1) | ((%3)<<16))
  %assign ctl%[slot] (%2) | (pending<<11)
  %assign pending (((((%2)>>5)&7)=0) || ((((%2)>>8)&7)=0))
  %assign count count+1
@@ -38,10 +38,11 @@
 %endmacro
 %macro mark 1
  SASS_END
- %assign %1 (count/3)*32
+ .L_%1:
 %endmacro
 %macro branch 2
- emit 0xe24000000000000f | (((%1-(count/3*32+(count % 3+2)*8))&0xffffff)<<20),flow,%2
+ %assign _br_off ((count % 3) + 2) * 8
+ emit 0xe24000000000000f | ((((.L_%1 - $ - _br_off) & 0xffffff)) << 20),flow,%2
 %endmacro
 %define quit emit 0xe30000000000000f,flow
 %define sr(d,s) emit 0xf0c8000000000000|ab(d,0,s),slow
@@ -54,11 +55,13 @@
 %define sel(d,a,b,p) emit 0x5ca0000000000000|abc(d,a,b,p)
 %define shl_i(d,a,b) emit 0x3848000000000000|ab(d,a,b)
 %define shr_i(d,a,b) emit 0x3828000000000000|ab(d,a,b)
+%define sar_i(d,a,b) emit 0x3829000000000000|ab(d,a,b)
 %define lop(d,a,b,f) emit 0x5c40000000000000|ab(d,a,b)|((f)<<41)
-%define mask(d,a,b) emit 0x3840000000000000|ab(d,a,b)
+%define mask(d,a,b) emit 0x3840000000000000|ab(d,a,(b)&0x7ffff)|(((b)&0x80000)<<37)
 %define lop3(d,a,b,c,t) emit 0x5be7000000000000|abc(d,a,b,c)|((t)<<28)
 %define addi(d,a,b) emit 0x1c00000000000000|ab(d,a,(b)&0xffffffff)
 %define iadd(d,a,b) emit 0x5c10000000000000|ab(d,a,b)
+%define isub(d,a,b) emit 0x5c10000000000000|ab(d,a,b)|(1<<48)
 %define iadd3(d,a,b,c) emit 0x5cc0000000000000|abc(d,a,b,c)
 %define xmad(d,a,b,c) emit 0x5b00000000000000|abc(d,a,b,c)
 %define isc(d,a,b,s) emit 0x5c18000000000000|abc(d,a,b,s)
@@ -93,11 +96,16 @@
 %define shfl(d,a,i,m) emit 0xef17007c30000000|ab(d,a,i)|((m)<<30),slow
 %define sync_cta emit 0xf0a81b8000000000,flow
 %define iset(p,a,b,cmp) emit 0x5b61000000000007|abc((p)<<3,a,b,7)|((cmp)<<49),flow
+%define uset(p,a,b,cmp) emit 0x5b60000000000007|abc((p)<<3,a,b,7)|((cmp)<<49),flow
 %define fset(p,a,b,cmp) emit 0x5bb0000000000007|abc((p)<<3,a,b,7)|((cmp)<<48),flow
 ; Byte offset register plus a 64-bit kernel parameter, including carry.
 %macro ptr 3
  emit 0x4c10800000000000|ab(%1,%3,80+2*(%2))
  emit 0x4c10080000000000|ab(%1+1,ZR,81+2*(%2))
+%endmacro
+%macro ptr64 4
+ emit 0x4c10800000000000|ab(%1,%3,80+2*(%2))
+ emit 0x4c10080000000000|ab(%1+1,%4,81+2*(%2))
 %endmacro
 %macro advance 2
  emit 0x1c10000000000000|ab(%1,%1,%2)
@@ -106,6 +114,39 @@
 %macro adv_reg 2
  emit 0x5c10800000000000|ab(%1,%1,%2)
  emit 0x5c10080000000000|ab(%1+1,%1+1,ZR)
+%endmacro
+%macro adv_s32 3
+ sar_i(%3,%2,31)
+ emit 0x5c10800000000000|ab(%1,%1,%2)
+ emit 0x5c10080000000000|ab(%1+1,%1+1,%3)
+%endmacro
+%macro add64 3
+ emit 0x5c10800000000000|ab(%1,%2,%3)
+ emit 0x5c10080000000000|ab(%1+1,%2+1,%3+1)
+%endmacro
+%macro sub64 3
+ emit 0x5c10800000000000|ab(%1,%2,%3)|(1<<48)
+ emit 0x5c10080000000000|ab(%1+1,%2+1,%3+1)|(1<<48)
+%endmacro
+
+; Branchless exact unsigned 32-bit divmod for 0 <= num < 2^24, 1 <= den < 2^24.
+; q=%1, r=%2, num=%3, den=%4, t1=%5, t2=%6 (all distinct; clobbers P0).
+%macro udivmod_u32 6
+ i2f(%5,%3)
+ i2f(%6,%4)
+ rcp(%2,%6)
+ fmul(%1,%5,%2)
+ fnma(%5,%1,%6,%5)
+ ffma(%1,%5,%2,%1)
+ f2i(%1,%1)
+ mad32 %5,%1,%4,ZR,%6,%2
+ uset(0,%5,%3,4)
+ addi(%1,%1,-1),alu,0
+ isub(%5,%5,%4),alu,0
+ isub(%2,%3,%5)
+ uset(0,%2,%4,6)
+ addi(%1,%1,1),alu,0
+ isub(%2,%2,%4),alu,0
 %endmacro
 
 ; Low 32 bits of a*b+c, using two scratch registers (distinct from

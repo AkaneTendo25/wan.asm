@@ -888,4 +888,5 @@ kernel ordered_attn_sm61,8,96,768
  stg(18,10,5,0)
  finish
 %include "gpu/sm61_train_kernels.asm"
+%include "gpu/sm61_vae_kernels.asm"
 %endif

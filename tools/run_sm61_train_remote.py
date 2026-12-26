@@ -91,6 +91,8 @@ def run_remote(parser, args):
         cmd += ["--save", args.save]
     if args.seed != 1337:
         cmd += ["--seed", str(args.seed)]
+    if args.uefi_rng:
+        cmd.append("--uefi-rng")
 
     quoted = " ".join("'" + p.replace("'", "''") + "'" for p in cmd)
     script = (
@@ -239,9 +241,50 @@ def build_lora_layout(layers: int, rank: int):
     return entries, off
 
 
-def init_lora_params(entries, total_elems: int, rank: int, seed: int, nonzero_b: bool = False) -> np.ndarray:
-    rng = np.random.default_rng(seed)
+class UefiXorshift64Star:
+    """Exact match for gt_uniform / gt_normal_pair in asm/uefi/gp104_train.inc."""
+
+    def __init__(self, seed: int):
+        self.state = (int(seed) & 0xFFFFFFFFFFFFFFFF) or 1337
+
+    def uniform(self, n: int) -> np.ndarray:
+        s = self.state
+        out = np.empty(n, dtype=np.float64)
+        mask = 0xFFFFFFFFFFFFFFFF
+        mult = 2685821657736338717
+        scale = 2.0 ** -32
+        for i in range(n):
+            s ^= (s >> 12)
+            s ^= (s << 25) & mask
+            s ^= (s >> 27)
+            u = (((s * mult) & mask) >> 32) + 1
+            out[i] = u * scale
+        self.state = s
+        return out
+
+    def normal(self, n: int) -> np.ndarray:
+        pairs = (n + 1) // 2
+        u = self.uniform(pairs * 2).reshape(pairs, 2)
+        r = np.sqrt(-2.0 * np.log(u[:, 0]))
+        th = 2.0 * math.pi * u[:, 1]
+        out = np.empty((pairs, 2), dtype=np.float32)
+        out[:, 0] = (np.cos(th) * r).astype(np.float32)
+        out[:, 1] = (np.sin(th) * r).astype(np.float32)
+        return out.reshape(-1)[:n]
+
+
+def init_lora_params(
+    entries, total_elems: int, rank: int, seed: int, nonzero_b: bool = False, uefi_rng: bool = False
+) -> np.ndarray:
     master = np.zeros(total_elems, dtype=np.float32)
+    if uefi_rng:
+        ur = UefiXorshift64Star(seed)
+        for _, _, _, in_dim, out_dim, a_off, b_off in entries:
+            lim = 1.0 / math.sqrt(in_dim)
+            u = ur.uniform(rank * in_dim)
+            master[a_off : a_off + rank * in_dim] = ((2.0 * u - 1.0) * lim).astype(np.float32)
+        return master
+    rng = np.random.default_rng(seed)
     for _, _, _, in_dim, out_dim, a_off, b_off in entries:
         lim = 1.0 / math.sqrt(in_dim)
         master[a_off : a_off + rank * in_dim] = rng.uniform(-lim, lim, size=rank * in_dim).astype(np.float32)
@@ -307,6 +350,7 @@ class Sm61Trainer:
         clip: float = 1.0,
         seed: int = 1337,
         nonzero_b: bool = False,
+        uefi_rng: bool = False,
     ):
         self.drv = drv
         self.dims = dims
@@ -358,7 +402,7 @@ class Sm61Trainer:
         # LoRA layout & parameter buffers
         self.entries, self.n_params = build_lora_layout(layers, rank)
         self.entry_map = {(e[0], e[1]): e for e in self.entries}
-        master_init = init_lora_params(self.entries, self.n_params, rank, seed, nonzero_b=nonzero_b)
+        master_init = init_lora_params(self.entries, self.n_params, rank, seed, nonzero_b=nonzero_b, uefi_rng=uefi_rng)
         self.master = drv.upload(master_init)
         self.grad = drv.alloc(self.n_params * 4)
         self.m_buf = drv.alloc(self.n_params * 4)
@@ -987,7 +1031,8 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
     try:
         tr = Sm61Trainer(
             drv, w_host, s_host, dims, shape_info,
-            layers=30, rank=args.rank, alpha=args.alpha, lr=args.lr, wd=args.wd, clip=args.clip, seed=args.seed,
+            layers=30, rank=args.rank, alpha=args.alpha, lr=args.lr, wd=args.wd, clip=args.clip,
+            seed=args.seed, uefi_rng=args.uefi_rng,
         )
         free, total = drv.mem_info()
         print(
@@ -996,9 +1041,14 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
         )
         if len(samples) == 1:
             tr.encode_context(samples[0][1])
-        rng = np.random.default_rng(args.seed + 999)
-        # Fixed validation probe (same noise + t=0.5) to measure true loss progress
-        val_eps = rng.normal(0.0, 1.0, size=tr.latent_count).astype(np.float32)
+        if args.uefi_rng:
+            ur = UefiXorshift64Star(args.seed + 999)
+            val_eps = ur.normal(tr.latent_count)
+            rng = None
+        else:
+            rng = np.random.default_rng(args.seed + 999)
+            # Fixed validation probe (same noise + t=0.5) to measure true loss progress
+            val_eps = rng.normal(0.0, 1.0, size=tr.latent_count).astype(np.float32)
         val_t = args.fixed_t if args.fixed_t is not None else 0.5
 
         losses = []
@@ -1009,6 +1059,10 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
                 tr.encode_context(txt_f16)
             if args.fixed_t is not None:
                 eps_step, t_step = val_eps, val_t
+            elif args.uefi_rng:
+                z = float(ur.normal(1)[0])
+                t_step = args.shift / (args.shift + math.exp(-z))
+                eps_step = ur.normal(tr.latent_count)
             else:
                 z = float(rng.normal(0.0, 1.0))
                 t_step = args.shift / (args.shift + math.exp(-z))
@@ -1255,6 +1309,7 @@ def main():
     parser.add_argument("--fixed-t", type=float, default=None)
     parser.add_argument("--save", type=str, default=None)
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--uefi-rng", action="store_true")
     args = parser.parse_args()
 
     if args.remote:

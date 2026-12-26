@@ -3133,7 +3133,11 @@ efi_main:
     mov r9d, [pixels_w]
     mov r10d, [frames]
     stamp vae_start
+%ifdef UEFI_BS
     call decode_impl
+%else
+    call gp_or_cpu_vae
+%endif
     stamp vae_end
 
     ; Firmware APs return to MP Services. Native workers wait for the next epoch.

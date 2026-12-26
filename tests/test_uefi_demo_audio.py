@@ -21,7 +21,7 @@ IMAGES = ["BOOTX64.EFI", "BOOTX64_UEFI_BS.EFI"]
 @pytest.mark.parametrize("name", IMAGES)
 def test_application(name):
     data = (ROOT / "build" / name).read_bytes()
-    assert len(data) < (160000 if name == "BOOTX64.EFI" else 120000) and data[:2] == b"MZ"
+    assert len(data) < (262144 if name == "BOOTX64.EFI" else 120000) and data[:2] == b"MZ"
     offset, = struct.unpack_from("<I", data, 60)
     assert data[offset:offset+6] == b"PE\0\0\x64\x86"
     opt = offset + 24

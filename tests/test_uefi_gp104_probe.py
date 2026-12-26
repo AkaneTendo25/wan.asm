@@ -194,6 +194,8 @@ screen_off: resb 1
 fb_base: resq 1
 gp_gop_base: resq 1
 d_ok: resb 1
+gt_ok: resb 1
+gv_ok: resb 1
 fb_end: resq 1
 log_buf: resq 1
 log_len: resq 1
@@ -376,14 +378,14 @@ def test_gmmu_v2(descriptors, request):
         assert q(off+8) == 0
     unified = request.node.callspec.params["descriptors"] == "unified"
     if unified:
-        for i in range(7):
+        for i in range(13):
             table = 0x60000 + i * 4096
             assert q(0x42008 + i*8) == ((base + table) >> 4) | 12
             for j in range(256):
                 phys = 0x40000000 + (256*i+j)*0x200000
                 assert q(table + j*16) == (phys >> 4) | 9
                 assert q(table + j*16 + 8) == 0
-    for offset, size in ((0x45000, 256), (0x46000, 32), (0x47000, 4096 if unified else 512)):
+    for offset, size in ((0x45000, 256), (0x46000, 32), (0x47000, 7168 if unified else 512)):
         assert q(offset+0x200) == (base+0x40000) | 0xc06
         assert q(offset+0x208) == (size << 20)-1
 
@@ -660,7 +662,7 @@ def test_gp104_compute_image(tmp_path):
         0x200221ec, 0, 0x80000000,
         0x200320b9, 0, 0, 15,
         0x200221e4, 0, 0x3000000,
-        0x20022582, 0, 0x20000, 0x200120ad, 0x10100, 0x200120af, 3)
+        0x20022582, 0, 0x40000, 0x200120ad, 0x10100, 0x200120af, 3)
 
 
 def test_gp104_qmd_reuse(tmp_path):
@@ -850,7 +852,7 @@ def test_gp104_fw_slots():
 
 
 def test_gp104_train_arena_cfg_and_safetensors(tmp_path):
-    """Test TRAIN.CFG defaults/parser, 32-bit Training Arena layout, Kaiming init, and 900-key safetensors."""
+    """Test TRAIN.CFG defaults/parser, 64-bit Training Arena layout (F=1 & F=5), Kaiming init, and 900-key safetensors."""
     import json
     import sys
 
@@ -867,7 +869,7 @@ latent_count: resd 1
 alignb 16
 hdr_buf: resb 256*1024
 layer_buf: resb 4*1024*1024
-out_summary: resd 128
+out_summary: resq 64
 section .rodata
 cfg_sample:
     db '# comment line',10
@@ -888,59 +890,59 @@ _start:
     ; 1) Verify defaults finalize floats even without TRAIN.CFG
     call gt_cfg_defaults
     mov eax,[gt_steps]
-    mov [out_summary+0],eax
+    mov [out_summary+0*8],rax
     mov eax,[gt_lr_f]
-    mov [out_summary+4],eax
+    mov [out_summary+1*8],rax
     mov eax,[gt_alpha_f]
-    mov [out_summary+8],eax
+    mov [out_summary+2*8],rax
     mov eax,[gt_scale_f]
-    mov [out_summary+12],eax
+    mov [out_summary+3*8],rax
 
     ; 2) Parse TRAIN.CFG overrides
     lea rsi,[cfg_sample]
     mov ecx,cfg_sample_len
     call gt_parse_cfg
     mov eax,[gt_steps]
-    mov [out_summary+16],eax
+    mov [out_summary+4*8],rax
     mov eax,[gt_rank]
-    mov [out_summary+20],eax
+    mov [out_summary+5*8],rax
     mov eax,[gt_lr_f]
-    mov [out_summary+24],eax
+    mov [out_summary+6*8],rax
     mov eax,[gt_fixed_t_f]
-    mov [out_summary+28],eax
+    mov [out_summary+7*8],rax
     mov eax,[gt_seed]
-    mov [out_summary+32],eax
+    mov [out_summary+8*8],rax
 
-    ; 3) Verify arena fits inside 32-bit PD1[1..7] for max F=1 (seq=1560, weights end=0x78E00000)
+    ; 3) Verify arena fits for F=1 (seq=1560, weights end=0x78E00000)
     mov dword [seq],1560
     mov dword [latent_count],1560*64
     mov eax,0x78E00000
     call gt_init_arena
     jc .fail
-    mov eax,[gt_arena_base]
-    mov [out_summary+36],eax
-    mov eax,[gt_arena_end]
-    mov [out_summary+40],eax
+    mov rax,[gt_arena_base]
+    mov [out_summary+9*8],rax
+    mov rax,[gt_arena_end]
+    mov [out_summary+10*8],rax
     mov eax,[gt_n_params]
-    mov [out_summary+44],eax
-    mov eax,[gt_va_master]
-    mov [out_summary+48],eax
-    mov eax,[gt_va_grad]
-    mov [out_summary+52],eax
-    mov eax,[gt_va_m]
-    mov [out_summary+56],eax
-    mov eax,[gt_va_v]
-    mov [out_summary+60],eax
-    mov eax,[gt_va_ckpt]
-    mov [out_summary+64],eax
-    mov eax,[gt_va_d_k]
-    mov [out_summary+68],eax
-    mov eax,[gt_va_d_v]
-    mov [out_summary+72],eax
-    mov eax,[gt_va_d_o]
-    mov [out_summary+76],eax
-    mov eax,[gt_va_scalar]
-    mov [out_summary+80],eax
+    mov [out_summary+11*8],rax
+    mov rax,[gt_va_master]
+    mov [out_summary+12*8],rax
+    mov rax,[gt_va_grad]
+    mov [out_summary+13*8],rax
+    mov rax,[gt_va_m]
+    mov [out_summary+14*8],rax
+    mov rax,[gt_va_v]
+    mov [out_summary+15*8],rax
+    mov rax,[gt_va_ckpt]
+    mov [out_summary+16*8],rax
+    mov rax,[gt_va_d_k]
+    mov [out_summary+17*8],rax
+    mov rax,[gt_va_d_v]
+    mov [out_summary+18*8],rax
+    mov rax,[gt_va_d_o]
+    mov [out_summary+19*8],rax
+    mov rax,[gt_va_scalar]
+    mov [out_summary+20*8],rax
 
     ; 4) Verify small seq < 512 (seq=390) still gives d_k / d_v >= 512*1536*4 bytes
     mov dword [seq],390
@@ -948,37 +950,46 @@ _start:
     mov eax,0x78E00000
     call gt_init_arena
     jc .fail
-    mov eax,[gt_va_d_k]
-    mov [out_summary+84],eax
-    mov eax,[gt_va_d_v]
-    mov [out_summary+88],eax
-    mov eax,[gt_va_ck_raw]
-    mov [out_summary+92],eax
+    mov rax,[gt_va_d_k]
+    mov [out_summary+21*8],rax
+    mov rax,[gt_va_d_v]
+    mov [out_summary+22*8],rax
+    mov rax,[gt_va_ck_raw]
+    mov [out_summary+23*8],rax
 
-    ; 5) Restore seq=1560 and verify gt_init_layer_master + gt_build_st_header
-    mov dword [seq],1560
-    mov dword [latent_count],1560*64
-    mov eax,0x78E00000
+    ; 5) Verify 64-bit arena fits F=5 (seq=7800, 17 frames) and crosses 4 GiB into PD1[8..13]
+    mov dword [seq],7800
+    mov dword [latent_count],7800*64
+    mov eax,0x79926900
     call gt_init_arena
     jc .fail
+    mov rax,[gt_arena_base]
+    mov [out_summary+28*8],rax
+    mov rax,[gt_arena_end]
+    mov [out_summary+29*8],rax
+    mov rax,[gt_va_ffn_pre]
+    mov [out_summary+30*8],rax
+    mov rax,[gt_va_scalar]
+    mov [out_summary+31*8],rax
+
+    ; 6) Verify gt_init_layer_master + gt_sample_t + gt_build_st_header (adapters at F=5)
     mov qword [gt_rng_state],42
     lea rdi,[layer_buf]
     call gt_init_layer_master
-    mov [out_summary+96],ecx    ; bytes written for 1 layer
-    ; Sample 4 values from gt_sample_t
+    mov [out_summary+24*8],rcx  ; bytes written for 1 layer
     call gt_sample_t
     mov eax,[gt_cur_t_f]
-    mov [out_summary+100],eax
+    mov [out_summary+25*8],rax
     call gt_sample_t
     mov eax,[gt_cur_t_f]
-    mov [out_summary+104],eax
+    mov [out_summary+26*8],rax
 
     lea rdi,[hdr_buf]
     call gt_build_st_header
-    mov [out_summary+108],eax   ; 8 + header_len
+    mov [out_summary+27*8],rax  ; 8 + header_len
     mov rbx,rax
 
-    ; Write out_summary (128 dwords = 512 bytes) + gt_adapters (300*32 = 9600 bytes)
+    ; Write out_summary (64 qwords = 512 bytes) + gt_adapters (300*48 = 14400 bytes)
     ; + layer_buf (first 16384 bytes) + hdr_buf (rbx bytes)
     lea rsi,[out_summary]
     mov edx,512
@@ -1023,72 +1034,82 @@ write_all:
     local_tool("ld", "-static", "-nostdlib", "-o", exe, obj)
     raw = local_tool(exe)
 
-    # Unpack summary
-    def u32(idx):
-        return struct.unpack_from("<I", raw, idx * 4)[0]
+    # Unpack summary (64-bit slots)
+    def u64(idx):
+        return struct.unpack_from("<Q", raw, idx * 8)[0]
 
     def f32(idx):
-        return struct.unpack_from("<f", raw, idx * 4)[0]
+        return struct.unpack_from("<f", raw, idx * 8)[0]
 
     # 1) Defaults finalized
-    assert u32(0) == 10
+    assert u64(0) == 10
     assert abs(f32(1) - 2e-4) < 1e-9
     assert abs(f32(2) - 16.0) < 1e-6
     assert abs(f32(3) - 1.0) < 1e-6
 
     # 2) Parsed TRAIN.CFG
-    assert u32(4) == 5 and u32(5) == 16 and u32(8) == 42
+    assert u64(4) == 5 and u64(5) == 16 and u64(8) == 42
     assert abs(f32(6) - 2.5e-4) < 1e-9
     assert abs(f32(7) - 0.5) < 1e-6
 
     # 3) Arena bounds & alignment for max F=1 (seq=1560)
-    arena_base, arena_end, n_params = u32(9), u32(10), u32(11)
+    arena_base, arena_end, n_params = u64(9), u64(10), u64(11)
     assert arena_base == 0x78E00000
-    assert arena_end < 0xD0000000  # comfortably fits inside 32-bit PD1[1..7] (< 3.5 GiB)
+    assert arena_end < 0xD0000000
     assert n_params == 30 * (8 * (1536 + 1536) + 2 * (1536 + 8960)) * 16 == 21_872_640
-    va_master, va_grad, va_m, va_v, va_ckpt = u32(12), u32(13), u32(14), u32(15), u32(16)
-    for va in (va_master, va_grad, va_m, va_v, va_ckpt, u32(17), u32(18), u32(19), u32(20)):
+    va_master, va_grad, va_m, va_v, va_ckpt = u64(12), u64(13), u64(14), u64(15), u64(16)
+    for va in (va_master, va_grad, va_m, va_v, va_ckpt, u64(17), u64(18), u64(19), u64(20)):
         assert va % 256 == 0
     assert va_grad - va_master >= n_params * 4
     assert va_m - va_grad >= n_params * 4
     assert va_v - va_m >= n_params * 4
     assert va_ckpt - va_v >= n_params * 4
-    assert u32(20) + 256 == arena_end
+    assert u64(20) + 256 == arena_end
 
     # 4) Small seq < 512 still allocates >= 512*1536*4 bytes for d_k and d_v
-    small_dk, small_dv, small_ck_raw = u32(21), u32(22), u32(23)
+    small_dk, small_dv, small_ck_raw = u64(21), u64(22), u64(23)
     assert small_dv - small_dk >= 512 * 1536 * 4
     assert small_ck_raw - small_dv >= 512 * 1536 * 4
 
-    # 5) Layer master init + gt_sample_t
-    layer_bytes = u32(24)
+    # 5) 64-bit F=5 (seq=7800, 17 frames) crosses 4 GiB and stays inside PD1[1..13] (< 0x1C0000000)
+    f5_base, f5_end, f5_ffn_pre, f5_scalar = u64(28), u64(29), u64(30), u64(31)
+    assert f5_base == 0x79926900
+    assert f5_end > 0x1_0000_0000 and f5_end < 0x1_C000_0000
+    assert f5_ffn_pre + 7800 * 8960 * 4 > 0x1_0000_0000
+    assert f5_scalar > 0x1_0000_0000
+    assert f5_scalar + 256 == f5_end
+
+    # 6) Layer master init + gt_sample_t
+    layer_bytes = u64(24)
     assert layer_bytes == (n_params // 30) * 4
     t0, t1 = f32(25), f32(26)
     assert 0.0 < t0 < 1.0 and 0.0 < t1 < 1.0 and t0 != t1
 
-    # Check 300 adapters table
+    # Check 300 adapters table (48 bytes each: <4I4Q, laid out for F=5 starting at f5_base)
     adapters_off = 512
+    f5_va_master = f5_base
+    f5_va_grad = f5_va_master + ((n_params * 4 + 255) & ~255)
     seen_w = set()
     for i in range(300):
-        w_idx, in_d, out_d, a_va, b_va, da_va, db_va, pad = struct.unpack_from(
-            "<8I", raw, adapters_off + i * 32
+        w_idx, in_d, out_d, pad, a_va, b_va, da_va, db_va = struct.unpack_from(
+            "<4I4Q", raw, adapters_off + i * 48
         )
         assert w_idx not in seen_w and pad == 0
         seen_w.add(w_idx)
         assert b_va - a_va == in_d * 16 * 4
-        assert da_va - va_grad == a_va - va_master
-        assert db_va - va_grad == b_va - va_master
+        assert da_va - f5_va_grad == a_va - f5_va_master
+        assert db_va - f5_va_grad == b_va - f5_va_master
     assert len(seen_w) == 300
 
     # Check first layer Kaiming uniform A bounds (|A| <= 1/sqrt(1536), nonzero)
-    layer_sample = struct.unpack_from("<4096f", raw, 512 + 300 * 32)
+    layer_sample = struct.unpack_from("<4096f", raw, 512 + 300 * 48)
     lim = 1.0 / (1536 ** 0.5)
     assert max(abs(x) for x in layer_sample) <= lim + 1e-6
     assert any(abs(x) > lim * 0.5 for x in layer_sample)
 
     # Check 900-key .safetensors header + assemble real file & run verify_lora_comfy.py
-    hdr_total = u32(27)
-    hdr_raw = raw[512 + 300 * 32 + 16384:]
+    hdr_total = u64(27)
+    hdr_raw = raw[512 + 300 * 48 + 16384:]
     assert len(hdr_raw) == hdr_total
     hdr_len, = struct.unpack_from("<Q", hdr_raw, 0)
     assert hdr_len + 8 == hdr_total and hdr_len % 16 == 0

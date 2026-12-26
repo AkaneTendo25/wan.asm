@@ -1,5 +1,10 @@
 ; GP104 (nv134): Nouveau engine/device/base.c selects gp102 CE/FB,
-; gp100 FIFO/MMU and gm107 BAR. PD1[1..7] map VRAM for DiT tensor storage.
+; gp100 FIFO/MMU and gm107 BAR. PD1[1..13] map up to 6.5 GiB VRAM for tensor storage.
+%ifdef GP104_UNIFIED
+%define GP104_VA64
+%elifdef GP104_VA64_PROBE
+%define GP104_VA64
+%endif
 PD3 equ 0x40000
 PD2 equ 0x41000
 PD1 equ 0x42000
@@ -36,6 +41,8 @@ bar2: resq 1
 pci_old: resw 1
 crc_src: resd 1
 crc_table: resd 256
+gp_vram_mib: resd 1
+gp_va_limit: resq 1
 section .rodata
 ; clc06f.h DMA_INCR, clc1b5.h PASCAL_DMA_COPY_B
 %define INC4(m,n) (0x20000000 | ((n)<<16) | (4<<13) | ((m)>>2))
@@ -151,34 +158,38 @@ prepare_dma:
     add ecx,16
     cmp ecx,8*16
     jb .huge
-%ifdef GP104_UNIFIED
+%ifdef GP104_VA64
     ; Keep PD1[0] for compute setup, including BAR apertures, code and GR context.
-    ; VA 512 MiB..4 GiB -> physical 1..4.5 GiB, above SHADOW/WPR.
+    ; VA 512 MiB..7.0 GiB -> physical 1.0..7.5 GiB, above SHADOW/WPR (trimmed dynamically if VRAM < 8 GiB).
 %assign bank 1
-%rep 7
+%rep 13
     host_entry PD1+bank*8,0x60000+(bank-1)*4096,12
 %assign bank bank+1
 %endrep
     lea rdi,[rbx+0x60000]
-    mov eax,(0x40000000>>4)|9
-    mov ecx,7*256
+    mov rax,(0x40000000>>4)|9
+    mov ecx,13*256
 .tensor:
     mov [rdi],rax
-    add eax,0x200000>>4
+    add rax,0x200000>>4
     add rdi,16
     loop .tensor
 %endif
     lea rax,[rbx+PD3+0xc06]       ; VER2 | 64K | VOL | HOST
 %macro instance 2
     mov [rbx+%1+0x200],rax
-    mov dword [rbx+%1+0x208],%2-1
+    mov rcx,(%2)-1
+    mov [rbx+%1+0x208],rcx
 %endmacro
     instance INST1,0x10000000
     instance INST2,0x2000000
-%ifdef GP104_UNIFIED
-    instance CHANNEL,0x100000000
+%ifdef GP104_VA64
+    instance CHANNEL,0x1c0000000
+    mov rax,0x1c0000000
+    mov [gp_va_limit],rax
 %else
     instance CHANNEL,0x20000000
+    mov qword [gp_va_limit],0x20000000
 %endif
     ; gk104_chan_ramfc_write: coherent physical USERD, 512 GP entries.
     lea rdi,[rbx+CHANNEL]
@@ -345,6 +356,35 @@ probe_gpu:
     jne .test
     line 'VRAM_8192_OK'
 .test:
+    mov [gp_vram_mib],ebx
+%ifdef GP104_VA64
+    ; Trim PD1[1..13] and CHANNEL va_limit dynamically for cards with < 8 GiB VRAM.
+    mov eax,ebx
+    sub eax,1536
+    shr eax,9
+    cmp eax,13
+    jbe .va_cap
+    mov eax,13
+.va_cap:
+    mov ecx,eax
+    inc ecx
+    mov rdx,rcx
+    shl rdx,29
+    mov [gp_va_limit],rdx
+    dec rdx
+    mov [r14+CHANNEL+0x208],rdx
+.va_trim:
+    cmp ecx,14
+    jae .va_logged
+    mov qword [r14+PD1+rcx*8],0
+    inc ecx
+    jmp .va_trim
+.va_logged:
+    say 'VA_LIMIT='
+    mov rax,[gp_va_limit]
+    call hex16
+    call newline
+%endif
     mov eax,[r15+0x1700]
     mov [saved_window],eax
     mov eax,[r15+0x1704]
@@ -1021,6 +1061,8 @@ cleanup_gpu:
 .failed:
 %ifdef GP104_UNIFIED
     mov byte [d_ok],0
+    mov byte [gt_ok],0
+    mov byte [gv_ok],0
 %endif
     line 'BAR restore timeout'
 .window:

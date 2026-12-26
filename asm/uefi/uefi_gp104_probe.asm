@@ -294,6 +294,8 @@ efi_main:
     lea rdx,[rax+34*1024*1024]
     call map_range
 %ifdef GP104_UNIFIED
+    cmp byte [gp_vae_mode],0
+    jne .map_vae
     mov rax,[wbin_ptr]
     lea rdx,[rax+AUTO_BYTES]
     call map_range
@@ -305,6 +307,23 @@ efi_main:
     call map_range
     mov rax,[gt_out_ptr]
     lea rdx,[rax+GT_OUT_BYTES]
+    call map_range
+    jmp .no_train_map
+.map_vae:
+    mov rax,[gv_wbin_ptr]
+    mov rdx,rax
+    add rdx,[gv_wbin_alloc]
+    call map_range
+    mov rax,[gv_lat_ptr]
+    mov rdx,rax
+    add rdx,[gv_lat_alloc]
+    call map_range
+    mov rax,[gv_rgb_ptr]
+    mov rdx,rax
+    add rdx,[gv_rgb_alloc]
+    call map_range
+    mov rax,[gv_scratch]
+    lea rdx,[rax+GV_SCRATCH_BYTES]
     call map_range
 .no_train_map:
 %endif
@@ -354,6 +373,8 @@ efi_main:
     jz restore
     bt dword [fw_cr4],18
     setc [restore_xcr0]
+    cmp byte [gp_vae_mode],0
+    jne .skip_init_lat
     cmp byte [gp_train_mode],0
     jne .skip_init_lat
     mov dword [rng_state],123
@@ -398,6 +419,8 @@ restore:
     popfq
     line '[gp104] firmware restored'
 %ifdef GP104_UNIFIED
+    cmp byte [gp_vae_mode],0
+    jne .save_vae
     cmp byte [gp_train_mode],0
     jne .save_train
     cmp byte [d_ok],1
@@ -406,6 +429,14 @@ restore:
     test rax,rax
     jnz finish
     line 'GPU_LAT.F32_OK'
+    jmp finish
+.save_vae:
+    cmp byte [gv_ok],1
+    jne finish
+    call gp_save_vae
+    test rax,rax
+    jnz finish
+    line 'GPU_RGB.F32_OK'
     jmp finish
 .save_train:
     cmp byte [gt_ok],1

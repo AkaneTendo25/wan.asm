@@ -396,7 +396,6 @@ gp104_dit_run:
     lea rdi,[qmd]
     mov ecx,768/4
     rep movsd
-    mov dword [gp_put],1
     mov dword [d_step],0
     mov eax,[seq]
     add eax,63
