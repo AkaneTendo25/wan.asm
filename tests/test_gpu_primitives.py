@@ -211,14 +211,17 @@ def test_driver():
     eager, lazy = source.split("%assign eager_functions nf")
     kernels = re.findall(r"^kernel (\w+),", eager, re.M)
     optional = re.findall(r"^kernel (\w+),", lazy, re.M)
-    assert optional == ["quant_act_mxfp4", "gemm_mxfp4_nt"]
+    assert optional == ["quant_act_mxfp4", "gemm_mxfp4_nt",
+                        "quant_act_nvfp4", "quant_grad_nvfp4_sr", "gemm_nvfp4_nt", "repack_nvfp4_t"]
     startup = lib.wan_gpu_last_jit_info().decode()
     assert all(f"{name} shared_bytes=" not in startup for name in optional)
     if lib.wan_gpu_sm_version() >= 120:
         assert lib.wan_gpu_load_mxfp4() == 0
+        assert lib.wan_gpu_load_nvfp4() == 0
         kernels.extend(optional)
     else:
         assert lib.wan_gpu_load_mxfp4() == -2
+        assert lib.wan_gpu_load_nvfp4() == -2
     for i, name in enumerate(kernels):
         stats = []
         for attr in (1, 4, 3):

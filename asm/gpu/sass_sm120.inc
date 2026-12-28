@@ -244,6 +244,8 @@
 %define stg_u8(a,s,o)   emit120 (0x0986|a_fld(a)|b_fld(s)|soff24(o)), 0x000000000c101104, ctl_store
 %define stg_u16(a,s,o)  emit120 (0x0986|a_fld(a)|b_fld(s)|soff24(o)), 0x000000000c101504, ctl_store
 %define stg_32(a,s,o)   emit120 (0x0986|a_fld(a)|b_fld(s)|soff24(o)), 0x000000000c101904, ctl_store
+%define redg_max_u32(a,s) emit120 (0x098e|a_fld(a)|b_fld(s)), 0x000000000d12e104, ctl_store
+%define redg_add_f32(a,s) emit120 (0x09a6|a_fld(a)|b_fld(s)), 0x000000000c12f304, ctl_store
 %define stg_64(a,s,o)   emit120 (0x0986|a_fld(a)|b_fld(s)|soff24(o)), 0x000000000c101b04, ctl_store
 %define stg_128(a,s,o)  emit120 (0x0986|a_fld(a)|b_fld(s)|soff24(o)), 0x000000000c101d04, ctl_store
 
@@ -282,6 +284,8 @@
 ; HMMA.16816.F32 Rd[4], Ra[4], Rb[2], Rc[4]
 %define hmma_16816(d,a,b,c)        emit120 (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000001800|((c)&255)), ctrl(15,0,7,7,0,0)
 %define hmma_raw(d,a,b,c,ctl)      emit120_raw (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000001800|((c)&255)), ctl
+%define hmma_16816_bf16(d,a,b,c)        emit120 (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000041800|((c)&255)), ctrl(15,0,7,7,0,0)
+%define hmma_bf16_raw(d,a,b,c,ctl)      emit120_raw (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000041800|((c)&255)), ctl
 ; HMMA.16816.F16 Rd[2], Ra[4], Rb[2], Rc[2]
 %define hmma_16816_f16(d,a,b,c)    emit120 (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000000800|((c)&255)), ctrl(15,0,7,7,0,0)
 %define hmma_f16_raw(d,a,b,c,ctl)  emit120_raw (0x023c|d_fld(d)|a_fld(a)|b_fld(b)), (0x0000000000000800|((c)&255)), ctl
@@ -291,6 +295,8 @@
 ; OMMA.SF.16864.F32.E2M1.E2M1.E8 Rd[4], Ra[4], Rb[2], Rc[4], Rsa, Rsb, URZ
 %define omma_sf_16864(d,a,b,c,sa,sb) emit120 (0x047f|d_fld(d)|a_fld(a)|b_fld(b)|(((sa)&255)<<40)|(((sb)&255)<<52)|(7<<60)), (0x0000000000083e00|((c)&255)), ctrl(15,0,7,7,0,0)
 %define omma_raw(d,a,b,c,sa,sb,ctl)  emit120_raw (0x047f|d_fld(d)|a_fld(a)|b_fld(b)|(((sa)&255)<<40)|(((sb)&255)<<52)|(7<<60)), (0x0000000000083e00|((c)&255)), ctl
+%define omma_sf_16864_ue4m3(d,a,b,c,sa,sb) emit120 (0x047f|d_fld(d)|a_fld(a)|b_fld(b)|(((sa)&255)<<40)|(((sb)&255)<<52)|(7<<60)), (0x0000000000043e00|((c)&255)), ctrl(15,0,7,7,0,0)
+%define omma_ue4m3_raw(d,a,b,c,sa,sb,ctl)  emit120_raw (0x047f|d_fld(d)|a_fld(a)|b_fld(b)|(((sa)&255)<<40)|(((sb)&255)<<52)|(7<<60)), (0x0000000000043e00|((c)&255)), ctl
 
 ; FP32, FP16, MXFP4, FP64, conversions & warp shuffles
 %define ffma(d,a,b,c)          emit120 (0x0223|d_fld(d)|a_fld(a)|b_fld(b)), ((c)&255)
@@ -327,6 +333,9 @@
 %define hmax2_zero(d,a)        emit120 (0x200000ff00000240|d_fld(d)|a_fld(a)), 0x0000000007800000
 %define f2fp_ab(d,a,b)         emit120 (0x023e|d_fld(d)|a_fld(a)|b_fld(b)), 0x00000000000000ff
 %define f2fp_e2m1(d,a,b)       emit120 (0x023e|d_fld(d)|a_fld(a)|b_fld(b)), 0x00000000042070ff
+%define f2fp_e4m3(d,a,b)       emit120 (0x023e|d_fld(d)|a_fld(a)|b_fld(b)), 0x00000000048070ff
+%define f2fp_f16_e4m3(d,b)     emit120 (0x023e|d_fld(d)|a_fld(ZR)|b_fld(b)), 0x00000000020006ff
+%define f2fp_f16_e2m1(d,b)     emit120 (0x023e|d_fld(d)|a_fld(ZR)|b_fld(b)), 0x00000000020402ff
 %define half_float(d,b,h)      emit120 (0x0230|d_fld(d)|a_fld(ZR)|b_fld(b)|((2+(h))<<60)), 0x0000000000004100
 %define shfl_bfly(d,a,lane_xor) emit120 (0x0f89|d_fld(d)|a_fld(a)|(((lane_xor)&31)<<53)|(0x1f<<40)|(3<<58)), 0x00000000000e0000, ctl_slow
 

@@ -69,8 +69,6 @@ gpu_lora:
     cmp rax,rsi
     jae .bad
     sub rsi,rax
-    cmp rsi,0x7fffffff
-    ja .bad
     mov [lora_size],rsi
     lea rsi,[rdi+8]
     lea r15,[rsi+rax]
@@ -223,7 +221,7 @@ gpu_lora:
     call .peek
     cmp al,']'
     je .close_array
-    call .number
+    call .dimension
     mov [rbp+16],eax
     mov dword [rbp+28],1
     call .peek
@@ -231,7 +229,7 @@ gpu_lora:
     je .close_array
     mov al,','
     call .expect
-    call .number
+    call .dimension
     mov [rbp+20],eax
     mov dword [rbp+28],2
     jmp .close_array
@@ -281,27 +279,26 @@ gpu_lora:
     add rax,rax
 .span:
     add rax,[rbp]
+    jc .bad
     cmp rax,[rbp+8]
     jne .bad
-    ; Store (end,start) sorted by start. Most writers already order
-    ; descriptors by offset, so insertion normally needs no shifts.
+    ; Sort descriptor pointers by start, retaining both 64-bit offsets.
     cmp r14d,10*3*256
     jae .bad
-    shl rax,32
-    or rax,[rbp]
+    mov rax,[rbp]
     lea rdi,[lora_ranges]
     mov ecx,r14d
 .insert:
     test ecx,ecx
     jz .store_range
     mov rdx,[rdi+rcx*8-8]
-    cmp edx,eax
+    cmp [rdx],rax
     jb .store_range
     mov [rdi+rcx*8],rdx
     dec ecx
     jmp .insert
 .store_range:
-    mov [rdi+rcx*8],rax
+    mov [rdi+rcx*8],rbp
     inc r14d
 .end_object:
     mov al,'}'
@@ -326,9 +323,10 @@ gpu_lora:
     lea rdi,[lora_ranges]
     xor eax,eax
 .range:
-    cmp eax,[rdi]
+    mov rdx,[rdi]
+    cmp rax,[rdx]
     jne .bad
-    mov eax,[rdi+4]
+    mov rax,[rdx+8]
     add rdi,8
     dec r14d
     jnz .range
@@ -707,6 +705,11 @@ gpu_lora:
 .terminate:
     mov byte [r8+rcx],0
     ret
+.dimension:
+    call .number
+    cmp rax,0x7fffffff
+    ja .bad
+    ret
 .number:
     call .peek
     xor eax,eax
@@ -719,9 +722,9 @@ gpu_lora:
     cmp edx,9
     ja .number_end
     imul rax,10
+    jo .bad
     add rax,rdx
-    cmp rax,0x7fffffff
-    ja .bad
+    jo .bad
     inc rsi
     inc ecx
     jmp .digit

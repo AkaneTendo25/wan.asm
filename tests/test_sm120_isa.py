@@ -135,6 +135,8 @@ kernel120 isa_all_macros, 4, 64, 4096, 1
  stg_u8(34, 28, 0)
  stg_u16(34, 28, 2)
  stg_32(34, 28, 4)
+ redg_add_f32(34, 28)
+ redg_max_u32(34, 28)
  stg_64(34, 36, 8)
  stg_128(34, 40, 16)
  movi(38, 0)
@@ -159,9 +161,13 @@ kernel120 isa_all_macros, 4, 64, 4096, 1
  ldsm_t_x2(44, 38, 32)
  ldsm_t_x4(48, 38, 48)
  hmma_16816(48, 40, 44, 48)
+ hmma_16816_bf16(48, 40, 44, 48)
+ hmma_bf16_raw(48, 40, 44, 48, ctl_alu)
  hmma_16816_f16(44, 40, 44, 44)
  imma_16832(48, 40, 44, 48)
  omma_sf_16864(48, 40, 44, 48, 28, 29)
+ omma_sf_16864_ue4m3(48, 40, 44, 48, 28, 29)
+ omma_ue4m3_raw(48, 40, 44, 48, 28, 29, ctl_alu)
  ffma(20, 21, 22, 23)
  ffma_i(20, 21, __float32__(2.0), 23)
  fmul(20, 21, 22)
@@ -196,6 +202,9 @@ kernel120 isa_all_macros, 4, 64, 4096, 1
  f2i_u_trunc(28, 20)
  f2fp_ab(28, 20, 21)
  f2fp_e2m1(28, 20, 21)
+ f2fp_e4m3(28, 20, 21)
+ f2fp_f16_e4m3(5, 7)
+ f2fp_f16_e2m1(9, 4)
  half_float(20, 28, 0)
  half_float(21, 28, 1)
  shfl_bfly(20, 21, 16)
@@ -282,6 +291,11 @@ def test_sm120_isa_roundtrip():
         sym = d / "probe.map"
         elf = d / "probe.cubin"
         src.write_text(ISA_PROBE_ASM, encoding="utf-8")
+        # Check each REDG operand independently of the probe's higher registers.
+        for addr, value, used in ((34, 7, 36), (2, 37, 38)):
+            for op, hi in ((0x79a6, 0x0c12f304), (0x798e, 0x0d12e104)):
+                red = struct.pack("<QQ", op | (addr << 24) | (value << 32), hi)
+                assert pk._scan_sm120_instructions(red) == ([], [], False, used)
 
         sp.run(
             [nasm, "-f", "bin", f"-I{ROOT / 'asm'}/", "-Werror", f"-DMAPFILE={sym}", str(src), "-o", str(raw)],
@@ -310,6 +324,9 @@ def test_sm120_isa_roundtrip():
                 "STS.U8", "STS.U16", "STS ", "STS.64", "STS.128",
                 "LDGSTS.E.BYPASS.128", "LDGDEPBAR", "DEPBAR.LE", "BAR.SYNC",
                 "LDSM.16.M88.2", "LDSM.16.M88.4", "LDSM.16.MT88.2", "LDSM.16.MT88.4",
+                "REDG.E.MAX.STRONG.GPU", "F2FP.F16.E4M3.UNPACK_B", "F2FP.F16.E2M1.UNPACK_B",
+                "HMMA.16816.F32.BF16", "REDG.E.ADD.F32.FTZ.RN.STRONG.GPU",
+                "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C",
                 "HMMA.16816.F32", "HMMA.16816.F16", "IMMA.16832.S8.S8",
                 "OMMA.SF.16864.F32.E2M1.E2M1.E8",
                 "FFMA", "FMUL", "FADD", "FMNMX", "FSEL", "FSETP",

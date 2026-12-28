@@ -5,6 +5,9 @@ alignb 8
 slots: resq 16
 g_weights: resq 17400
 quant_w: resq 17400
+amax_w: resq 17400
+upload_amax: resq 1
+upload_pass: resq 1
 scale_w: resq 17400
 dit_arenas: resq 3
 staging_device: resq 1
@@ -128,8 +131,9 @@ upload_model:
  mov dword [upload_int],0
  address_op cmp,r13,g_weights
  jne .plan
- cmp qword [arg_mxfp4],0
- je .w8
+ mov rax,[arg_mxfp4]
+ or rax,[arg_qlora_nvfp4]
+ jz .w8
  mov dword [upload_int],2
  jmp .plan
 .w8:
@@ -183,7 +187,7 @@ upload_model:
  address_op cmp,r15,st_header
  je .elements
  cmp dword [r14+4],4
- je .elements
+ jae .elements
  cmp dword [r14+4],1
  je fatal
  mov eax,STAGE_LIMIT
@@ -202,22 +206,36 @@ upload_model:
  jb .dense
  cmp dword [upload_int],0
  je .dense
+ cmp qword [arg_qlora_nvfp4],0
+ je .check_mx
+ cmp dword [r14+4],3
+ je nv_incompatible
+ jmp .fp4_layout
+.check_mx:
  cmp qword [arg_mxfp4],0
  je .int8
  cmp dword [r14+4],3
  je mx_incompatible
- ; A single allocation per matrix: 32 packed bytes + 2 scales per K tile.
+.fp4_layout:
+ ; One contiguous allocation per matrix, matching the WBIN payload.
  add ecx,63
  shr ecx,6
  mov eax,[r14+28]
  imul rcx,rax
  imul rsi,rcx,34
+ cmp qword [arg_qlora_nvfp4],0
+ je .fp4
+ lea rsi,[rsi+rcx*2+4]
+ lea rax,[rsi-4]
+ add rax,[r12+16]
+ with_table amax_w, mov [tbl+rbp*8],rax
+.fp4:
  with_table quant_w, append_tensor r12+16,tbl+rbp*8,rsi
  shl rcx,5
  with_table quant_w, add rcx,[tbl+rbp*8]
  with_table scale_w, mov [tbl+rbp*8],rcx
  cmp dword [r14+4],4
- je .advance
+ jae .advance
  jmp .scratch
 .int8:
  with_table quant_w, append_tensor r12+16,tbl+rbp*8,rdx
@@ -302,9 +320,14 @@ upload_model:
  with_table scale_w, mov [tbl+rbp*8],r9
  cmp dword [upload_int],2
  jne .half
+ cmp qword [arg_qlora_nvfp4],0
+ je .packed_base
+ mov rax,[r12+16]
+ with_table amax_w, add [tbl+rbp*8],rax
+.packed_base:
  xor eax,eax
  cmp dword [r14+4],4
- jne .stream
+ jb .stream
  mov [r13+rbp*8],rax
  mov rdi,r8
  mov rsi,[r14+8]
@@ -316,6 +339,27 @@ upload_model:
  add rax,[r13+rbp*8]
 .stream:
  mov [r13+rbp*8],rax
+ test rax,rax
+ jnz .single
+ cmp qword [arg_qlora_nvfp4],0
+ je .single
+ ; Replay the mapped source after reducing amax over every chunk.
+ with_table amax_w, mov rdi,[tbl+rbp*8]
+ mov [upload_amax],rdi
+ xor esi,esi
+ mov edx,1
+ checked wan_gpu_memset32
+ mov qword [upload_pass],2
+.pass:
+ xor eax,eax
+ with_table quant_w, mov r8,[tbl+rbp*8]
+ with_table scale_w, mov r9,[tbl+rbp*8]
+ call stream_matrix
+ cmp qword [upload_pass],0
+ je .done
+ mov qword [upload_pass],0
+ jmp .pass
+.single:
  call stream_matrix
 .done:
  add r14,64
@@ -469,20 +513,33 @@ stream_matrix:
  jnz .dense
  cmp dword [r14+4],3
  je .advance
+ cmp qword [arg_qlora_nvfp4],0
+ jne .fp4
  cmp qword [arg_mxfp4],0
  je .s8
+.fp4:
  mov r9d,[r14+32]
  add r9d,63
  shr r9d,6
  add r9d,r9d
+ cmp qword [arg_qlora_nvfp4],0
+ je .mx
+ gpu quant_act_nvfp4,ebp,1,r9d,[scratch_device],[int_dst],[scale_dst],[r14+32],[upload_amax],[upload_pass]
+ jmp .offset
+.mx:
  gpu quant_act_mxfp4,ebp,1,r9d,[scratch_device],[int_dst],[scale_dst],[r14+32]
+.offset:
  mov eax,[r14+32]
  add eax,63
  shr eax,6
  imul eax,ebp
- add rax,rax
- add [scale_dst],rax
- shl rax,4
+ lea rcx,[rax*2]
+ cmp qword [arg_qlora_nvfp4],0
+ je .scales
+ add rcx,rcx
+.scales:
+ add [scale_dst],rcx
+ shl rax,5
  add [int_dst],rax
  jmp .next
 .s8:

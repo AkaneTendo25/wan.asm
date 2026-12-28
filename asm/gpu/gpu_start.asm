@@ -28,8 +28,14 @@ att_worker equ fatal
 default rel
 section .rodata
 gpu_options: db "--weights",0,"--taehv",0,"--prompt",0,"--noise",0,"--seed",0,"--dump-latent",0,"--out",0,"--threads",0,"--trace",0,"--one-step",0,"--frames",0,"--height",0,"--width",0,"--steps",0,"--shift",0,"--timesteps",0,"--dmd",0,"--vae",0,"--t5",0,"--prompt-text",0,"--dump-prompt",0,"--gpu-info",0,"--cfg",0,"--neg-prompt",0,"--neg-prompt-file",0,"--magcache",0,"--sage-attn",0,"--w8a8",0,"--lora",0,"--lora-scale",0,"--live-preview",0,"--decode-only",0,"--dump-rgb",0,0
-train_options: db "--train",0,"--train-data",0,"--train-steps",0,"--lora-rank",0,"--lora-alpha",0,"--lr",0,"--weight-decay",0,"--grad-clip",0,"--save-lora",0,"--preview-after",0,"--dump-grads",0,"--fixed-sample",0,"--replay-flow",0,"--replay-block",0,"--pack-wds",0,"--input-dir",0,"--vae-enc",0,"--prompt-dim",0,"--prompt-length",0,"--mxfp4",0,"--train-shuffle",0,"--save-every",0,"--warmup",0,0
+train_options: db "--train",0,"--train-data",0,"--train-steps",0,"--lora-rank",0,"--lora-alpha",0,"--lr",0,"--weight-decay",0,"--grad-clip",0,"--save-lora",0,"--preview-after",0,"--dump-grads",0,"--fixed-sample",0,"--replay-flow",0,"--replay-block",0,"--pack-wds",0,"--input-dir",0,"--vae-enc",0,"--prompt-dim",0,"--prompt-length",0,"--mxfp4",0,"--train-shuffle",0,"--save-every",0,"--warmup",0,"--qlora-nvfp4",0,0
 ui_options: db "--ui",0,"--music",0,"--autostart",0,"--ui-record",0,"--ptx",0,0
+nv_error: db "qlora-nvfp4 requires sm_120+ (Blackwell), detected sm_"
+nv_error_len equ $-nv_error
+nv_train: db "NVFP4 weights require --train --qlora-nvfp4",10
+nv_train_len equ $-nv_train
+nv_combo: db "--qlora-nvfp4 is incompatible with --mxfp4, --w8a8, --lora, --dmd, --decode-only, --preview-after, --pack-wds and INT8 weights",10
+nv_combo_len equ $-nv_combo
 mx_error: db "mxfp4 requires sm_120+ (Blackwell), detected sm_"
 mx_error_len equ $-mx_error
 mx_combo: db "mxfp4 is incompatible with --train, --w8a8, --lora and INT8 weights",10
@@ -96,6 +102,7 @@ arg_mxfp4: resq 1
 arg_shuffle: resq 1
 arg_save_every: resq 1
 arg_warmup: resq 1
+arg_qlora_nvfp4: resq 1
 arg_ui: resq 1
 arg_music: resq 1
 arg_autostart: resq 1
@@ -184,7 +191,38 @@ print:
  mov edi,1
  jmp write_all
 
-check_mxfp4:
+nv_requires_train:
+ address rsi,nv_train
+ mov edx,nv_train_len
+ jmp mx_incompatible.emit
+nv_incompatible:
+ address rsi,nv_combo
+ mov edx,nv_combo_len
+ jmp mx_incompatible.emit
+
+check_nv_options:
+ cmp qword [arg_train],0
+ je nv_requires_train
+ mov rax,[arg_mxfp4]
+ or rax,[arg_w8a8]
+ or rax,[arg_lora]
+ or rax,[arg_dmd]
+ or rax,[arg_decode_only]
+ or rax,[arg_after]
+ or rax,[arg_pack]
+ jnz nv_incompatible
+ ret
+
+check_fp4:
+ cmp qword [arg_qlora_nvfp4],0
+ je .mx
+ call check_nv_options
+ cmp dword [sm_version],120
+ jae wan_gpu_load_nvfp4
+ address rsi,nv_error
+ mov edx,nv_error_len
+ jmp .unsupported
+.mx:
  cmp qword [arg_mxfp4],0
  je .done
  mov rax,[arg_train]
@@ -193,9 +231,10 @@ check_mxfp4:
  jnz mx_incompatible
  cmp dword [sm_version],120
  jae wan_gpu_load_mxfp4
- mov edi,2
  address rsi,mx_error
  mov edx,mx_error_len
+.unsupported:
+ mov edi,2
  call write_all
  mov eax,[sm_version]
  address rdi,digits+62
@@ -215,6 +254,15 @@ mx_incompatible:
  mov edi,2
  call write_all
  jmp fatal
+
+map_validate_dit:
+ sub rsp,8
+ mov rsi,[arg_weights]
+ call map_dit
+ add rsp,8
+ mov [weight_map],rax
+ xor edi,edi
+ jmp validate
 
 global _start:hidden
 _start:
@@ -237,11 +285,13 @@ _start:
  jnz .match
  add r12,8
  mov eax,1
- cmp ebx,60
- je .set
  cmp ebx,56
  je .set
- cmp ebx,58
+ cmp ebx,61
+ je .set
+ cmp ebx,57
+ je .set
+ cmp ebx,59
  je .set
  cmp ebx,53
  je .set
@@ -283,11 +333,11 @@ _start:
  jne .chk_ui_opt
  lea rsi,[train_options]
 .chk_ui_opt:
- cmp ebx,56
+ cmp ebx,57
  jne .more
  lea rsi,[ui_options]
 .more:
- cmp ebx,61
+ cmp ebx,62
  jb .try
  jmp fatal
 
@@ -302,8 +352,19 @@ gpu_pipeline_run:
 %ifdef WIN64
  save
 %endif
+ ; Reject INT8 WBIN before CUDA initialization or the SM capability check.
+ mov qword [weight_map],0
+ cmp qword [arg_qlora_nvfp4],0
+ je .init
+ call check_nv_options
+ cmp qword [arg_weights],0
+ je .init
+ cmp qword [arg_gpu_info],0
+ jne .init
+ call map_validate_dit
+.init:
  checked wan_gpu_init
- checked check_mxfp4
+ checked check_fp4
  cmp qword [arg_gpu_info],0
  je .model
  address rsi,name_buf
@@ -338,12 +399,12 @@ gpu_pipeline_run:
  address r15,dummy
  jmp .dims
 .dit:
- mov rsi,[arg_weights]
- call map_dit
- mov r15,rax
- xor edi,edi
- call validate
- checked check_mxfp4
+ cmp qword [weight_map],0
+ jne .validated
+ call map_validate_dit
+ checked check_fp4
+.validated:
+ mov r15,[weight_map]
  lea rsi,[r15+16]
  lea rdi,[dim]
  mov ecx,4
@@ -358,7 +419,6 @@ gpu_pipeline_run:
  imul eax,[dim],6
  mov [sixdim],eax
 
- mov [weight_map],r15
  cmp qword [arg_train],0
  je .dims
  call train_header

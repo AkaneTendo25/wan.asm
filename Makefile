@@ -1,7 +1,7 @@
 CORE_SOURCES = $(wildcard asm/kernels/*.asm asm/models/*.asm asm/sys/*.asm asm/sys/*.inc)
 UEFI_COMMON_SOURCES = $(CORE_SOURCES) asm/ui_draw.inc examples/hypernova.mod \
     $(filter-out asm/uefi/uefi_gp104_probe.asm,$(wildcard asm/uefi/*.asm)) asm/uefi/uefi_pe.inc
-GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc asm/gpu/sm86_kernels.asm asm/gpu/sass_sm86.inc asm/gpu/sm120_kernels.asm asm/gpu/sass_sm120.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
+GPU_HOST_SOURCES = $(filter-out asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc asm/gpu/sm86_kernels.asm asm/gpu/sass_sm86.inc asm/gpu/sm120_kernels.asm asm/gpu/sm120_train_kernels.asm asm/gpu/sm120_nvfp4_kernels.asm asm/gpu/sass_sm120.inc,$(wildcard asm/gpu/*.asm asm/gpu/*.inc))
 
 all: build/libwan_kernels.so build/wan.asm.bin build/BOOTX64.EFI build/BOOTX64_UEFI_BS.EFI build/libwan_gpu.so build/wan_gpu.asm.bin build/wan_gpu.exe build/BOOTX64_GP104.EFI build/sm61_kernels.cubin build/sm86_kernels.cubin build/sm120_kernels.cubin
 build/core.o: asm/core.asm $(CORE_SOURCES)
@@ -67,11 +67,11 @@ build/sm86_kernels.cubin: build/sm86_kernels.bin build/sm86_kernels.map asm/gpu/
 build/sm86_kernels.ptz: build/sm86_kernels.cubin tools/pack_ptx.py
 	python3 tools/pack_ptx.py $< $@
 
-build/sm120_kernels.bin build/sm120_kernels.map &: asm/gpu/sm120_kernels.asm asm/gpu/sass_sm120.inc
+build/sm120_kernels.bin build/sm120_kernels.map &: asm/gpu/sm120_kernels.asm asm/gpu/sm120_train_kernels.asm asm/gpu/sm120_nvfp4_kernels.asm asm/gpu/sass_sm120.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror -DMAPFILE=build/sm120_kernels.map $< -o build/sm120_kernels.bin
 
-build/sm120_kernels.cubin: build/sm120_kernels.bin build/sm120_kernels.map asm/gpu/sm120_kernels.asm tools/pack_cubin_sm120.py
+build/sm120_kernels.cubin: build/sm120_kernels.bin build/sm120_kernels.map asm/gpu/sm120_kernels.asm asm/gpu/sm120_train_kernels.asm asm/gpu/sm120_nvfp4_kernels.asm tools/pack_cubin_sm120.py
 	python3 tools/pack_cubin_sm120.py build/sm120_kernels.bin build/sm120_kernels.map asm/gpu/sm120_kernels.asm $@
 
 build/sm120_kernels.ptz: build/sm120_kernels.cubin tools/pack_ptx.py

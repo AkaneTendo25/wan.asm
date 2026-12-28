@@ -593,7 +593,7 @@ kernel120 gemm_fp16,11,248,49152,1
  %endrep
 %endmacro
 
-%macro fused_output 0-1 1
+%macro fused_output 0-2 1,0
 .fused:
  issue120 pred_ready,PT,isetp_u_r(P0,131,136,6)
  quit120_p P0
@@ -663,6 +663,9 @@ kernel120 gemm_fp16,11,248,49152,1
 .wide%+row:
    %endif
    ptr_arg_shl 140,2,135,width
+   %if %2 && width=2
+    nv_accumulate_row row,acc
+   %endif
    %assign g 0
    %rep 2
     columns g
@@ -1102,12 +1105,12 @@ kernel120 quant_act_mxfp4,4,24,0,0
 %macro mxfp4_load_scales 1
  %assign %%s 0
  %rep 4
-  issue120 async_read(1),P0,ldg_u16(240+%%s,216+2*%%s,%1)
+  issue120 async_read(1),P0,fp4_scale_load(240+%%s,216+2*%%s,%1)
   %assign %%s %%s+1
  %endrep
  %assign %%j 0
  %rep 8
-  issue120 async_read(1),P1,ldg_u16(244+%%j,224+2*%%j,%1)
+  issue120 async_read(1),P1,fp4_scale_load(244+%%j,224+2*%%j,%1)
   %assign %%j %%j+1
  %endrep
 %endmacro
@@ -1118,7 +1121,7 @@ kernel120 quant_act_mxfp4,4,24,0,0
   %assign %%j 0
   %rep 4
    %assign %%r 216+8*%%g+2*%%j
-   issue120 quick,PT,iadd3_i_cc(%%r,2+%%j,%%r,4,ZR)
+   issue120 quick,PT,iadd3_i_cc(%%r,2+%%j,%%r,4<<nv_format,ZR)
    %assign %%j %%j+1
   %endrep
   %assign %%j 0
@@ -1135,7 +1138,7 @@ kernel120 quant_act_mxfp4,4,24,0,0
  %assign %%j 0
  %rep 8
   %assign %%d (%1)+4*%%j
-  omma_raw(%%d,%2,(%3)+2*%%j,%%d,%5,(%6)+%%j,ctrl(1,1,7,7,(%4)*(%%j=0),0))
+  fp4_mma(%%d,%2,(%3)+2*%%j,%%d,%5,(%6)+%%j,ctrl(1,1,7,7,(%4)*(%%j=0),0))
   %assign %%j %%j+1
  %endrep
 %endmacro
@@ -1157,7 +1160,7 @@ kernel120 quant_act_mxfp4,4,24,0,0
  iadd3_i(213,213,-1,ZR)
  issue120 pred_ready,PT,isetp_s_i(P6,213,0,3)
  jump120 .done,P6
- mxfp4_load_scales 2
+ mxfp4_load_scales (2<<nv_format)
  omma_stripe 0,160,176,50,240,244
  fast(xor_i(208,208,32))
  fast(xor_i(209,209,32))
@@ -1170,14 +1173,23 @@ kernel120 quant_act_mxfp4,4,24,0,0
  jump120 .done,P6
 %endmacro
 
-kernel120 gemm_mxfp4_nt,13,255,49152,1
+; Shared 128x128 pipeline, parameterized by log2(scale bytes / 2).
+%macro fp4_gemm 1
+ %assign nv_format %1
+ %if nv_format
+  %define fp4_scale_load(d,a,o) ldg_32(d,a,o)
+  %define fp4_mma(d,a,b,c,sa,sb,ctl) omma_ue4m3_raw(d,a,b,c,sa,sb,ctl)
+ %else
+  %define fp4_scale_load(d,a,o) ldg_u16(d,a,o)
+  %define fp4_mma(d,a,b,c,sa,sb,ctl) omma_raw(d,a,b,c,sa,sb,ctl)
+ %endif
  tile_origin 8,248,249
  shl_i(215,11,16)
  or_r(215,215,6)          ; R215 = (m0>>7) | ((n0>>7)<<16)
  iadd3_i(213,22,63,ZR)
  shr_u_i(213,213,6)       ; R213 = K_blocks = ceil(K/64)
  shl_i(22,213,5)          ; R22  = stride_bytes = K_blocks * 32
- shl_i(19,213,1)          ; R19  = scale_stride = K_blocks * 2
+ shl_i(19,213,1+nv_format) ; two MX or four NV scale bytes per K64
  movr(211,22)             ; R211 = k_bytes_left
  shr_u_i(26,16,3)
  and_i(26,26,3)
@@ -1260,6 +1272,16 @@ kernel120 gemm_mxfp4_nt,13,255,49152,1
  jump120 .loop
 .done:
  depbar_le0
+ %if nv_format
+  nv_alpha 180,13,182
+  nv_alpha 181,14,182
+  fmul(180,180,181)
+  %assign i 0
+  %rep 128
+   fast(fmul(i,i,180))
+   %assign i i+1
+  %endrep
+ %endif
  and_i(250,215,0xffff)
  shl_i(250,250,7)         ; R250 = m0
  shr_u_i(251,215,16)
@@ -1272,6 +1294,12 @@ kernel120 gemm_mxfp4_nt,13,255,49152,1
  and_i(138,136,1)
  issue120 pred_ready,PT,isetp_u_i(P0,138,0,5)
  jump120 .odd_n,P0
+ %if nv_format
+  ; Half accumulation uses the scalar path to round only once.
+  and_i(138,137,96)
+  isetp_u_i(P0,138,64,2)
+  jump120 .odd_n,P0
+ %endif
  issue120 pred_ready,PT,isetp_u_i(P0,137,0,5)
  jump120 .fused,P0
  and_i(138,128,32)
@@ -1280,7 +1308,7 @@ kernel120 gemm_mxfp4_nt,13,255,49152,1
  issue120 pred_ready,PT,isetp_u_r(P0,138,136,4)
  jump120 .fused,P0
  plain_output 64,128
- fused_output 0
+ fused_output 0,%1
 
 ; Arbitrary odd-N epilogue (via SMEM stash, 4 passes x 16 rows x 64 cols = 16 KiB across 4 warps).
 .odd_n:
@@ -1371,13 +1399,22 @@ kernel120 gemm_mxfp4_nt,13,255,49152,1
   and_i(157,137,32)
   isetp_u_i(P2,157,0,5)
   jump120 .odd_fp32%+pass,P2
-  f2fp_ab(164,ZR,160)
-  ptr_arg_shl 162,2,158,1
+  %if nv_format
+   ptr_arg_shl 162,2,158,1
+   nv_add_old 1
+   f2fp_ab(164,ZR,160)
+  %else
+   f2fp_ab(164,ZR,160)
+   ptr_arg_shl 162,2,158,1
+  %endif
   issue120 async_store(1),P0,stg_u16(162,164,0)
   snop120 wait120(2)
   jump120 .odd_next%+pass
 .odd_fp32%+pass:
   ptr_arg_shl 162,2,158,2
+  %if nv_format
+   nv_add_old 2
+  %endif
   issue120 async_store(1),P0,stg_32(162,160,0)
   snop120 wait120(2)
 .odd_next%+pass:
@@ -1390,6 +1427,13 @@ kernel120 gemm_mxfp4_nt,13,255,49152,1
  %endrep
  quit120
  SASS_END
+ %undef fp4_mma
+ %undef fp4_scale_load
+%endmacro
+
+kernel120 gemm_mxfp4_nt,13,255,49152,1
+ fp4_gemm 0
+%include "gpu/sm120_nvfp4_kernels.asm"
 
 ; =============================================================================
 ; FlashAttention + SageAttention (4 kernels)
@@ -4332,3 +4376,5 @@ kernel120 vae_encode,7,32,0,0
  drain_sb0
  quit120
  SASS_END
+
+%include "gpu/sm120_train_kernels.asm"

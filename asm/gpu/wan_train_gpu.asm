@@ -8,6 +8,13 @@ tr_bytes: resq 1
 tr_stride: resq 1
 tr_state: resq 1
 tr_seed: resq 1
+nv_seed: resd 1
+nv_key: resd 1
+nv_aq: resq 1
+nv_as: resq 1
+nv_amax_a: resq 1
+nv_wt_q: resq 1
+nv_wt_s: resq 1
 tr_host: resq 1
 tr_master: resq 1
 tr_half: resq 1
@@ -94,6 +101,7 @@ tr_ids: db 1,3,5,7,13,15,17,19,23,25
 tr_loss_label: db "loss_e6=",0
 tr_gnorm_label: db "grad_norm_e6=",0
 tr_time_label: db "train_step_us=",0
+nv_ptx_label: db "ptx_modules_loaded=",0
 tr_step_infix: db "_step",0
 tr_st_ext: db ".safetensors",0
 tr_factor: dq 0.00000000023283064365386962890625
@@ -270,6 +278,7 @@ train_gpu:
  jz .seed
  call number
 .seed:
+ mov [nv_seed],eax
  inc rax
  mov [tr_state],rax
  mov rcx,0x9e3779b97f4a7c15
@@ -301,6 +310,12 @@ train_gpu:
 .all:
  call tr_allocate
  call tr_initialize
+ cmp qword [arg_qlora_nvfp4],0
+ je .initialized
+ call wan_gpu_ptx_modules_loaded
+ address rsi,nv_ptx_label
+ call report
+.initialized:
  mov rsi,[arg_block]
  test rsi,rsi
  jnz .replay
@@ -423,6 +438,33 @@ tr_allocate:
  mov ebx,[seq]
  cmp ebx,[length]
  cmovb ebx,[length]
+ cmp qword [arg_qlora_nvfp4],0
+ je .dense
+ ; Both orientations use rows of ceil(K/64) tiles (32 q + 4 s).
+ mov ebp,[hidden]
+ cmp ebp,[dim]
+ cmovb ebp,[dim]
+ add ebp,63
+ shr ebp,6
+ mov r12d,ebp
+ imul r12d,ebx
+ jo fatal
+ device_buf nv_aq,r12d,32
+ device_buf nv_as,r12d,4
+ device_buf nv_amax_a,4
+ mov r12d,[dim]
+ imul r12d,ebp
+ jo fatal
+ mov eax,[dim]
+ add eax,63
+ shr eax,6
+ imul eax,[hidden]
+ jo fatal
+ cmp r12d,eax
+ cmovb r12d,eax
+ device_buf nv_wt_q,r12d,32
+ device_buf nv_wt_s,r12d,4
+.dense:
  mov ebp,ebx
  imul ebp,[dim]
  jo fatal
@@ -652,11 +694,67 @@ tr_select:
  vmovdqu [tr_a],ymm0
  ret
 
+; Quantize FP16 X or FP32 gated dY. The default stream serializes
+; the reductions, repack and GEMM before the next projection reuses storage.
+%macro nv_grid 1
+ mov r9d,[%1]
+ add r9d,63
+ shr r9d,6
+ add r9d,r9d
+%endmacro
+%macro nv_product 6
+ mov r9d,[tr_rows]
+ add r9d,15
+ shr r9d,4
+ gpu gemm_nvfp4_nt,[%1],8,r9d,[nv_aq],%3,[tr_base],[tr_rows],[%1],[%2],1,%4,%5,0,0,[nv_as],%6,[nv_amax_a],slot_at(amax_w,rbp*8)
+%endmacro
+
+tr_nv_grad:
+ save
+ mov rax,[tr_dy]
+ cmp qword [tr_gate],0
+ je .ready
+ ; tr_delta is free until the subsequent LoRA dX product.
+ mov r8d,[tr_rows]
+ imul r8d,[tr_out]
+ gpu train_mix,r8d,256,1,[tr_dy],0,[tr_delta],r8,[unit],1,[tr_gate],[dim],0
+ mov rax,[tr_delta]
+.ready:
+ mov r13,rax
+ tr_clear nv_amax_a,1
+ ; WBIN id encodes layer and projection. Step is the other Philox word.
+ imul eax,ebp,0x9e3779b9
+ xor eax,[nv_seed]
+ mov [nv_key],eax
+%assign nv_flags 3
+%rep 2
+ nv_grid tr_out
+ gpu quant_grad_nvfp4_sr,[tr_rows],1,r9d,r13,[nv_aq],[nv_as],[tr_out],[nv_amax_a],nv_flags,[nv_key],[tr_step]
+%assign nv_flags 1
+%endrep
+ nv_grid tr_out
+ gpu repack_nvfp4_t,[tr_in],32,r9d,slot_at(quant_w,rbp*8),slot_at(scale_w,rbp*8),[nv_wt_q],[nv_wt_s],[tr_out],[tr_in]
+ nv_product tr_in,tr_out,[nv_wt_q],32,0,[nv_wt_s]
+ restore
+
 ; y = (x W^T + bias) + scale (x A^T) B^T, then optional residual.
 tr_project:
  save
  call tr_select
+ cmp qword [arg_qlora_nvfp4],0
+ je .dense
+ tr_clear nv_amax_a,1
+%assign nv_flags 2
+%rep 2
+ nv_grid tr_in
+ gpu quant_act_nvfp4,[tr_rows],1,r9d,[tr_src],[nv_aq],[nv_as],[tr_in],[nv_amax_a],nv_flags
+%assign nv_flags 0
+%endrep
+ nv_product tr_out,tr_in,slot_at(quant_w,rbp*8),33,slot_at(g_weights,rbp*8+8),slot_at(scale_w,rbp*8)
+ jmp .lora
+.dense:
  tr_gemm [tr_src],slot_at(g_weights,rbp*8),[tr_base],[tr_rows],[tr_out],[tr_in],1,33,slot_at(g_weights,rbp*8+8)
+.lora:
  tr_gemm [tr_src],[tr_a],[tr_low],[tr_rows],[tr_rank],[tr_in],1,0
  tr_gemm [tr_low],[tr_b],[tr_delta],[tr_rows],[tr_out],[tr_rank],1
  mov r8d,[tr_rows]
@@ -705,13 +803,24 @@ tr_linear_grad:
  gpu train_small,[tr_in],128,[tr_rank],[tr_low],[tr_src],[tr_da],[tr_rank],[tr_in],[tr_rows],6
  cmp qword [tr_dst],0
  je .done
+ cmp qword [arg_qlora_nvfp4],0
+ je .dense
+ call tr_nv_grad
+ jmp .lora
+.dense:
  gpu train_small,[tr_in],128,[tr_rows],[tr_tmp],slot_at(g_weights,rbp*8),[tr_base],[tr_rows],[tr_in],[tr_out],2
+.lora:
  gpu train_small,[tr_in],128,[tr_rows],[tr_low],rbx,[tr_delta],[tr_rows],[tr_in],[tr_rank],0
  jmp .combine
 .wide:
  gpu train_mix,r8d,256,1,[tr_dy],0,[tr_tmp],r8,[unit],0,[tr_gate],[dim],0
  cmp qword [tr_dst],0
  je .params
+ cmp qword [arg_qlora_nvfp4],0
+ je .wide_dense
+ call tr_nv_grad
+ jmp .params
+.wide_dense:
  tr_gemm [tr_tmp],slot_at(g_weights,rbp*8),[tr_base],[tr_rows],[tr_in],[tr_out],0
 .params:
  tr_gemm [tr_src],[tr_a],[tr_low],[tr_rows],[tr_rank],[tr_in],1,0

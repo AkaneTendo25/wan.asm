@@ -205,7 +205,7 @@ def _scan_sm120_instructions(code: bytes):
             track(ra, 2)
             track(rb, 2)
             track(rc, 2)
-        elif op == 0x47F:  # OMMA.SF.16864.F32.E2M1.E2M1.E8
+        elif op == 0x47F:  # OMMA.SF.16864.F32.E2M1.E2M1 (E8 or UE4M3)
             track(rd, 4)
             track(ra, 4)
             track(rb, 2)
@@ -234,6 +234,9 @@ def _scan_sm120_instructions(code: bytes):
             width = (hi >> 9) & 7
             track(rd if op in (0x981, 0x984) else rb, {5: 2, 6: 4}.get(width, 1))
             track(ra, 2 if op in (0x981, 0x986) else 1)
+        elif op in (0x9A6, 0x98E):  # REDG.E.ADD.F32 / MAX.U32, UR4 descriptor
+            track(ra, 2)
+            track(rb)
         elif op == 0xFAE:  # LDGSTS
             track(rd)
             track(ra, 2)
@@ -262,7 +265,7 @@ def _scan_sm120_instructions(code: bytes):
             if (op & 0xF00) == 0x200:
                 track(rb)
             track(rc, 2 if (op & 15) in (5, 7) else 1)
-        elif op in (0x23E,):  # F2FP (F16 or E2M1)
+        elif op in (0x23E,):  # F2FP pack/unpack (UNPACK_B uses RZ for A and C)
             track(rd)
             track(ra)
             track(rb)

@@ -222,7 +222,7 @@ validate:
  lea r8,[rax+128]
 .next:
 %ifdef GPU_EXE
- cmp dword [r8+4],4
+ cmp dword [r8+4],5
 %else
  cmp dword [r8+4],3
 %endif
@@ -246,13 +246,13 @@ validate:
  je .packed_i8
 %ifdef GPU_EXE
  cmp dword [r8+4],4
- je .mxfp4
+ jae .fp4
 %endif
  imul r11,4
  jo fatal
  jmp .extent
 %ifdef GPU_EXE
-.mxfp4:
+.fp4:
  cmp dword [rax+12],1
  ja fatal
  cmp dword [r8],1000
@@ -265,14 +265,29 @@ validate:
  mov edi,[r8+32]
  add rdi,63
  shr rdi,6
- imul rdi,34
  mov r11d,[r8+28]
  imul r11,rdi
  jo fatal
+ cmp dword [r8+4],5
+ je .nvfp4
+ imul r11,34
+ jo fatal
  mov qword [arg_mxfp4],1
+ jmp .extent
+.nvfp4:
+ cmp qword [arg_qlora_nvfp4],0
+ je nv_requires_train
+ imul r11,36
+ jo fatal
+ add r11,4
+ jo fatal
  jmp .extent
 %endif
 .packed_i8:
+%ifdef GPU_EXE
+ cmp qword [arg_qlora_nvfp4],0
+ jne nv_incompatible
+%endif
  cmp dword [r8+24],2
  jne fatal
  mov r10,[r8+28]

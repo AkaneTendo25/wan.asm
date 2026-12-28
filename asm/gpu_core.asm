@@ -12,6 +12,9 @@ default rel
 ;
 ; Grids (omitted dimensions are 1, all divisions round up):
 ;   gemm_fp16, gemm_w8a8_nt   N/128, M/128  (NN=0, NT=1, TN=2)
+;   gemm_mxfp4_nt, gemm_nvfp4_nt   N/8, M/16 (native grid selected below)
+;   quant_act_nvfp4, quant_grad_nvfp4_sr   M, 2*ceil(K/64)
+;   repack_nvfp4_t            K/32, 2*ceil(N/64)
 ;   quant_act_per_row_s8      M
 ;   layernorm, rmsnorm        M             (D divisible by 32)
 ;   rope, sinusoidal          pairs/256
@@ -64,7 +67,14 @@ wan_gpu_%1:
     jz aligned_nt
 .general:
 %endif
+%ifidni %1,gemm_nvfp4_nt
+    %define fp4_launch
+%endif
 %ifidni %1,gemm_mxfp4_nt
+    %define fp4_launch
+%endif
+%ifdef fp4_launch
+    %undef fp4_launch
     mov r8d, %2
     cmp qword [sm120_sass_module], 0
     je .mx_launch
@@ -129,32 +139,38 @@ kernel vae_softmax,256,0,1
 kernel vae_rgb,256,0,1
 kernel vae_clamp_rgb_y4m,256,0,1
 kernel vae_encode,256,0,1
-module adamw_lora
-kernel lora_hot_merge_fp16,128
-kernel grad_l2_norm_reduce,256
-kernel adamw_step_fp32,256
-kernel train_mix,256
-kernel train_small,128
-module norms_bwd
-kernel wan_rmsnorm_bwd,32
-kernel layernorm_adaln_bwd,32
-kernel rope_3d_bwd,256
-kernel gelu_tanh_bwd,256
-kernel silu_bwd,256
-kernel unpatchify_head_bwd,256
-kernel flow_matching_loss_bwd,256
-module flash_attn_bwd
-kernel flash_delta,128
-kernel flash_dq,128
-kernel flash_dkv,128
+module adamw_lora,0,1
+kernel lora_hot_merge_fp16,128,0,1
+kernel grad_l2_norm_reduce,256,0,1
+kernel adamw_step_fp32,256,0,1
+kernel train_mix,256,0,1
+kernel train_small,128,0,1
+module norms_bwd,0,1
+kernel wan_rmsnorm_bwd,32,0,1
+kernel layernorm_adaln_bwd,32,0,1
+kernel rope_3d_bwd,256,0,1
+kernel gelu_tanh_bwd,256,0,1
+kernel silu_bwd,256,0,1
+kernel unpatchify_head_bwd,256,0,1
+kernel flow_matching_loss_bwd,256,0,1
+module flash_attn_bwd,0,1
+kernel flash_delta,128,0,1
+kernel flash_dq,128,0,1
+kernel flash_dkv,128,0,1
 
 ; Optional kernels are a suffix so the normal startup walk and kernel
 ; indices are independent of architecture-specific modules.
 %assign eager_modules nm
 %assign eager_functions nf
-module gemm_mxfp4_sm120
+module gemm_mxfp4_sm120,0,1
 kernel quant_act_mxfp4,32,0,1
 kernel gemm_mxfp4_nt,32,0,1
+%assign nv_first nf
+module gemm_nvfp4_sm120,0,1
+kernel quant_act_nvfp4,32,0,1
+kernel quant_grad_nvfp4_sr,32,0,1
+kernel gemm_nvfp4_nt,32,0,1
+kernel repack_nvfp4_t,256,0,1
 
 section .rodata
 sass_active: db "sm86_sass=active",10,0
@@ -251,16 +267,30 @@ unpack_ptx:
     mov byte [rbx], 0
     jmp load_ptx
 
-global wan_gpu_sm_version:function, wan_gpu_load_mxfp4:function
+; Only PTX modules occupy modules[0..nm). Native handles follow the array.
+global wan_gpu_ptx_modules_loaded:function
+wan_gpu_ptx_modules_loaded:
+    xor eax,eax
+%assign mi 0
+%rep nm
+    cmp qword [modules+8*mi],1
+    sbb eax,-1
+%assign mi mi+1
+%endrep
+    ret
+
+global wan_gpu_sm_version:function
 wan_gpu_sm_version:
     mov eax,[sm_version]
     ret
 
-wan_gpu_load_mxfp4:
+%macro load_fp4 4
+global wan_gpu_load_%1:function
+wan_gpu_load_%1:
     cmp dword [sm_version],120
     jb .unsupported
     xor eax,eax
-    cmp qword [functions+8*eager_functions],0
+    cmp qword [functions+8*%2],0
     jne .done
     push rbx
     cmp qword [sm120_sass_module],0
@@ -274,12 +304,12 @@ wan_gpu_load_mxfp4:
 .load:
     sub rsp,16
     mov rdi,rsp
-    lea rsi,[ptx_gemm_mxfp4_sm120]
+    lea rsi,[ptx_gemm_%1_sm120]
     call unpack_ptx
     test eax,eax
     jnz .out
-%assign i eager_functions
-%rep nf-eager_functions
+%assign i %2
+%rep (%3-%2)
     lea rdi,[functions+i*8]
     mov rsi,[rsp]
     lea rdx,[func%[i]]
@@ -289,15 +319,15 @@ wan_gpu_load_mxfp4:
 %assign i i+1
 %endrep
     mov rdx,[rsp]
-    mov [modules+8*eager_modules],rdx
+    mov [modules+8*(%4)],rdx
 .out:
     add rsp,16
     pop rbx
 .done:
     ret
 .load_sass:
-%assign i eager_functions
-%rep nf-eager_functions
+%assign i %2
+%rep (%3-%2)
     lea rdi,[functions+i*8]
     mov rsi,[sm120_sass_module]
     lea rdx,[func%[i]]
@@ -311,8 +341,8 @@ wan_gpu_load_mxfp4:
     ret
 .fail_sass:
     mov ebx,eax
-    lea rdi,[functions+8*eager_functions]
-    mov ecx,nf-eager_functions
+    lea rdi,[functions+8*%2]
+    mov ecx,(%3-%2)
     xor eax,eax
     rep stosq
     mov eax,ebx
@@ -325,12 +355,16 @@ wan_gpu_load_mxfp4:
     mov ebx,eax
     mov rdi,[rsp]
     call cuModuleUnload wrt ..plt
-    lea rdi,[functions+8*eager_functions]
-    mov ecx,nf-eager_functions
+    lea rdi,[functions+8*%2]
+    mov ecx,(%3-%2)
     xor eax,eax
     rep stosq
     mov eax,ebx
     jmp .out
+
+%endmacro
+load_fp4 mxfp4,eager_functions,nv_first,eager_modules
+load_fp4 nvfp4,nv_first,nf,eager_modules+1
 
 ; Applies on the next initialization. The environment also forces PTX.
 global wan_gpu_set_force_ptx:function

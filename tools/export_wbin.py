@@ -1,8 +1,12 @@
 """Wan and TAEHV checkpoint conversion and deterministic fixtures."""
+from collections.abc import Mapping
+from contextlib import contextmanager
 import json
 import math
+import os
 import re
 import struct
+import tempfile
 from pathlib import Path
 import torch
 from torch import nn
@@ -59,6 +63,34 @@ def pack_mxfp4(tensor):
     return bytes(out + scales)
 
 
+def pack_nvfp4(tensor):
+    """Dtype 5: padded E2M1 pairs, UE4M3 per 16 values, scalar FP32 amax."""
+    rows, cols = tensor.shape
+    x = tensor.detach().cpu().half()  # Match the upload cast before reduction.
+    amax = x.abs().max().float()
+    if not torch.isfinite(amax):
+        raise ValueError("Non-finite NVFP4 weight after FP16 conversion")
+    alpha = torch.where(amax > 0, amax * (1 / 2688.), 1.)
+    mid = torch.tensor([.25, .75, 1.25, 1.75, 2.5, 3.5, 5.])
+    q, scales = bytearray(), bytearray()
+    for chunk in x.split(max(1, (1 << 20) // cols)):
+        block = torch.nn.functional.pad(chunk.float(), (0, -cols % 64)).reshape(-1, 16)
+        raw = block.abs().amax(1, keepdim=True) / (6 * alpha)
+        s = raw.clamp(max=448).to(torch.float8_e4m3fn)
+        scales.extend(s.view(torch.uint8).numpy().tobytes())
+        denom = alpha * s.float()
+        v = torch.where(denom > 0, block / denom, 0.)
+        mag = v.abs()
+        codes = torch.bucketize(mag, mid, out_int32=True)
+        for tie in (.75, 1.75, 3.5):
+            codes += mag == tie
+        codes |= v.signbit().int() << 3
+        q.extend((codes[:, ::2] | (codes[:, 1::2] << 4)).byte().numpy().tobytes())
+    q.extend(scales)
+    q.extend(struct.pack("<f", amax.item()))
+    return q
+
+
 def dequant_mxfp4(raw_bytes, rows, cols):
     """Decode dtype 4, removing the K padding."""
     stride = (cols + 63) // 64 * 64
@@ -73,12 +105,36 @@ def dequant_mxfp4(raw_bytes, rows, cols):
     return (values.view(-1, 32) * scales[:, None]).view(rows, stride)[:, :cols]
 
 
+def tensor_entry(idx, dtype_code, offset, size, shape):
+    dims = [*shape] + [0] * (4 - len(shape))
+    return struct.pack("<IIQQI4I2I12x", idx, dtype_code, offset, size,
+                       len(shape), *dims, *dims[:2])
+
+
+@contextmanager
+def _atomic_wbin(path):
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            tmp_name = stream.name
+            yield stream
+        os.replace(tmp_name, dst)
+    except BaseException:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def write_state(path, params, kind, config, ids, round_reference=False, quant="fp16"):
     # VAE layout revision 1 at offset 60: [O,(T),H,W,I].
     if kind in (2, 3, 4, 5, 7):
         config = list(config) + [0]*(11-len(config)) + [1]
     # Stream individual panels to keep peak RAM independent of output size.
-    with Path(path).open("wb") as stream:
+    with _atomic_wbin(path) as stream:
         stream.write(struct.pack("<8sII12II60x", b"WANASM01", 1, kind,
                                  *config, *([0]*(12-len(config))), len(params)))
         stream.seek(64*len(params), 1)
@@ -90,14 +146,18 @@ def write_state(path, params, kind, config, ids, round_reference=False, quant="f
                 name.startswith("blocks.") or
                 (kind in (2, 3) and idx >= 2000 and tensor.shape[-1] == 3) or
                 (kind in (4, 5) and (".residual." in name or ".resample." in name)))
-            t = tensor.detach().float()
+            nv = packed and quant == "nvfp4" and name.startswith("blocks.")
+            t = tensor.detach() if nv else tensor.detach().float()
             if packed:
                 if round_reference and not use_i8:
                     t.copy_(t.half().float())
                 if kind in (2, 3) and t.ndim == 4:
                     t = t.permute(0, 2, 3, 1)
                 t = t.flatten(1)
-            if packed and quant == "mxfp4" and name.startswith("blocks."):
+            if nv:
+                raw_bytes = pack_nvfp4(t)
+                dtype_code = 5
+            elif packed and quant == "mxfp4" and name.startswith("blocks."):
                 raw_bytes = pack_mxfp4(t)
                 dtype_code = 4
             elif use_i8:
@@ -109,9 +169,7 @@ def write_state(path, params, kind, config, ids, round_reference=False, quant="f
             else:
                 raw_bytes = memoryview(t.contiguous().numpy()).cast("B")
                 dtype_code = 0
-            shape = [*t.shape]+[0]*(4-t.ndim)
-            table.extend(struct.pack("<IIQQI4I2I12x", idx, dtype_code,
-                         stream.tell(), len(raw_bytes), t.ndim, *shape, *shape[:2]))
+            table.extend(tensor_entry(idx, dtype_code, stream.tell(), len(raw_bytes), t.shape))
             stream.write(raw_bytes)
             stream.write(bytes(-stream.tell()%64))
         stream.seek(128)
@@ -168,10 +226,53 @@ def diffusers_name(key):
     return key
 
 
+class SafeCheckpoint(Mapping):
+    """Keep only the directory in memory. A tensor owns its mapping until released."""
+    def __init__(self, path):
+        from safetensors import safe_open
+        if path.is_dir():
+            index = path / "diffusion_pytorch_model.safetensors.index.json"
+            indices = [index] if index.exists() else sorted(path.glob("*.index.json"))
+            if len(indices) > 1:
+                raise ValueError("Select an explicit checkpoint index")
+            if indices:
+                path = indices[0]
+        self.files = {}
+        if path.name.endswith(".index.json"):
+            for name, file in json.loads(path.read_text())["weight_map"].items():
+                shard = (path.parent / file).resolve()
+                if not shard.is_relative_to(path.parent.resolve()) or shard.suffix != ".safetensors":
+                    raise ValueError(f"Invalid shard {file}")
+                self.files[name] = shard
+            return
+        paths = [path]
+        if path.is_dir():
+            paths = sorted(path.glob("diffusion_pytorch_model*.safetensors"))
+            if not paths:
+                paths = sorted(path.glob("*.safetensors"))
+        for shard in paths:
+            with safe_open(shard, framework="pt", device="cpu") as f:
+                for name in f.keys():
+                    if name in self.files:
+                        raise ValueError(f"Duplicate tensor {name}")
+                    self.files[name] = shard
+
+    def __getitem__(self, name):
+        from safetensors import safe_open
+        with safe_open(self.files[name], framework="pt", device="cpu") as f:
+            return f.get_tensor(name)
+
+    def __iter__(self):
+        return iter(self.files)
+
+    def __len__(self):
+        return len(self.files)
+
+
 def checkpoint(path):
-    if path.suffix == ".safetensors":
-        from safetensors.torch import load_file
-        return load_file(str(path))
+    path = Path(path)
+    if path.is_dir() or path.suffix == ".safetensors" or path.name.endswith(".index.json"):
+        return SafeCheckpoint(path)
     data = torch.load(path, map_location="cpu", weights_only=True)
     return data.get("state_dict", data)
 
@@ -235,9 +336,12 @@ def convert_wan(src, out, lora=None, scale=1.0, quant="fp16"):
         src /= "transformer"
     cfg = (src if src.is_dir() else src.parent)/"config.json"
     c = json.loads(cfg.read_text()) if cfg.exists() else {}
-    heads = c.get("num_attention_heads", c.get("num_heads", 12))
+    source = checkpoint(src)
+    # Official single-file and indexed checkpoints may omit config.json.
+    large = any(re.search(r"(?:^|\.)blocks\.39\.", k) for k in source)
+    heads = c.get("num_attention_heads", c.get("num_heads", 40 if large else 12))
     d = c.get("dim", heads*c.get("attention_head_dim", 128))
-    f, n = c.get("ffn_dim",8960), c.get("num_layers",30)
+    f, n = c.get("ffn_dim",13824 if large else 8960), c.get("num_layers",40 if large else 30)
     freq, text, length = c.get("freq_dim",256), c.get("text_dim",4096), c.get("text_len",512)
     if (c.get("model_type","t2v") != "t2v" or list(c.get("patch_size",[1,2,2])) != [1,2,2]
             or c.get("eps",1e-6) != 1e-6 or not c.get("cross_attn_norm",True)
@@ -249,20 +353,34 @@ def convert_wan(src, out, lora=None, scale=1.0, quant="fp16"):
             num_heads=heads, num_layers=n, qk_norm=True, cross_attn_norm=True,
             eps=1e-6).state_dict()
     names = aliases(schema)
-    weights = {}
-    paths = sorted(src.glob("diffusion_pytorch_model*.safetensors")) if src.is_dir() else [src]
-    for path in paths:
-        for raw, t in checkpoint(path).items():
-            key = names.get(raw.removeprefix("transformer.").removeprefix("model.diffusion_model."))
-            if not key or key in weights or t.shape != schema[key].shape or not t.is_floating_point():
-                raise ValueError(f"Unexpected, duplicate or incompatible tensor {raw} {t.shape}")
-            weights[key] = t
-    missing = schema.keys()-weights.keys()
+    keys = {}
+    for raw in source:
+        key = names.get(raw.removeprefix("transformer.").removeprefix("model.diffusion_model."))
+        if not key or key in keys:
+            raise ValueError(f"Unexpected or duplicate tensor {raw}")
+        keys[key] = raw
+    missing = schema.keys()-keys.keys()
     if missing:
         raise ValueError(f"Missing {len(missing)} tensors including {sorted(missing)[:3]}")
+
+    class OrderedWeights(Mapping):
+        def __len__(self):
+            return len(schema)
+
+        def __iter__(self):
+            return iter(schema)
+
+        def __getitem__(self, key):
+            t = source[keys[key]]
+            if t.shape != schema[key].shape or not t.is_floating_point():
+                raise ValueError(f"Incompatible tensor {keys[key]} {t.shape}")
+            return t
+
+    weights = OrderedWeights()
     if lora:
+        weights = dict(weights)
         merge_lora(weights, checkpoint(Path(lora)), scale)
-    write_state(out, {k:weights[k] for k in schema}, 1,
+    write_state(out, weights, 1,
                 [d,f,heads,n,16,16,freq,text,length,1,2,2], wan_ids(n), quant=quant)
 
 
@@ -443,14 +561,14 @@ if __name__ == "__main__":
     parser.add_argument("--src", type=Path)
     parser.add_argument("--lora", type=Path)
     parser.add_argument("--lora-scale", type=float, default=1.)
-    parser.add_argument("--quant", choices=["fp16","int8","mxfp4"], default="fp16")
+    parser.add_argument("--quant", choices=["fp16","int8","mxfp4","nvfp4"], default="fp16")
     args = parser.parse_args()
     if args.mode != "tiny" and not args.src:
         parser.error("--src is required")
     if args.lora and args.mode != "wan1.3b":
         parser.error("--lora requires --mode wan1.3b")
-    if args.quant == "mxfp4" and args.mode not in ("tiny", "wan1.3b"):
-        parser.error("mxfp4 requires a Wan DiT")
+    if args.quant in ("mxfp4", "nvfp4") and args.mode not in ("tiny", "wan1.3b"):
+        parser.error(f"{args.quant} requires a Wan DiT")
     args.out.mkdir(exist_ok=True, parents=True)
     if args.mode == "tiny":
         fixtures(args.out, args.quant)

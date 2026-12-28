@@ -24,12 +24,18 @@ EXPECTED_KERNELS = {
     "gemm_fp16", "gemm_nt", "quant_act_per_row_s8", "gemm_w8a8_nt",
     # Blackwell MXFP4
     "quant_act_mxfp4", "gemm_mxfp4_nt",
+    "quant_act_nvfp4", "quant_grad_nvfp4_sr", "gemm_nvfp4_nt", "repack_nvfp4_t",
     # Flash & SageAttention
     "flash_attn_fwd", "smooth_k", "sage_quant", "sage_attn_fwd",
     # Norms, RoPE, implicit, LoRA pack
     "layernorm_adaln_fwd", "wan_rmsnorm_fwd", "rope_3d_fwd", "sinusoidal_1d",
     "patchify_conv3d", "unpatchify_head", "f16_to_f32", "f32_to_f16",
     "add_gated_residual", "add_residual", "modulate_add", "implicit", "lora_pack",
+    # Training
+    "lora_hot_merge_fp16", "grad_l2_norm_reduce", "flow_matching_loss_bwd",
+    "train_mix", "train_small", "adamw_step_fp32", "wan_rmsnorm_bwd",
+    "layernorm_adaln_bwd", "gelu_tanh_bwd", "silu_bwd", "rope_3d_bwd",
+    "unpatchify_head_bwd", "flash_delta", "flash_dq", "flash_dkv",
     # Sampling & 3D VAE
     "cast_weights", "unpack_weights", "denoise", "delta_cache", "silu_half",
     "vae_latent", "vae_gather", "vae_post", "vae_norm", "vae_softmax",
@@ -84,6 +90,7 @@ def test_elf_and_ptz():
     cubin = BUILD / "sm120_kernels.cubin"
     ptz = BUILD / "sm120_kernels.ptz"
     assert cubin.is_file(), f"missing {cubin}"
+    assert ptz.is_file(), f"missing {ptz}"
     nasm = shutil.which("nasm")
     if nasm:
         with tempfile.TemporaryDirectory() as td:
@@ -100,6 +107,16 @@ def test_elf_and_ptz():
 
     table = dict(sections(cubin))
     found = {s[6:] for s in table if s.startswith(".text.")}
+    source = (ROOT / "asm/gpu_core.asm").read_text()
+    eager, optional = source.split("%assign eager_modules nm")
+    modules = re.findall(r"^module (\w+),[01],1$", source, re.M)
+    assert len(modules) == len(set(modules)) == source.count("\nmodule ") == 14
+    assert eager.count("\nmodule ") == 12 and modules[-2:] == ["gemm_mxfp4_sm120", "gemm_nvfp4_sm120"]
+    assert "module gemm_mxfp4_sm120,0,1" in optional
+    assert "module gemm_nvfp4_sm120,0,1" in optional
+    names = re.findall(r"^kernel (\w+),\d+,[01],1$", source, re.M)
+    assert len(names) == source.count("\nkernel ") == len(found) == 55
+    assert set(names) == found
     assert found == EXPECTED_KERNELS, f"diff={found ^ EXPECTED_KERNELS}"
     for name in EXPECTED_KERNELS:
         code, pos, align, _ = table[".text." + name]
@@ -137,9 +154,11 @@ def test_disassembly():
     cubin = BUILD / "sm120_kernels.cubin"
     proc = sp.run([tool, "-hex", "-c", str(cubin)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    bad = [ln for ln in proc.stdout.splitlines() if re.search(r"INVALID|UNKNOWN|\?", ln, re.I)]
+    bad = [ln for ln in proc.stdout.splitlines() if re.search(r"INVALID|UNKNOWN|\?|\b(?:LDL|STL)\b", ln, re.I)]
     assert not bad, f"nvdisasm bad instructions:\n" + "\n".join(bad[:20])
     for op in ("LDCU.64", "HMMA.16816.F32", "IMMA.16832.S8.S8", "OMMA.SF.16864.F32.E2M1.E2M1.E8",
+               "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", "REDG.E.MAX.STRONG.GPU",
+               "F2FP.F16.E4M3.UNPACK_B", "F2FP.F16.E2M1.UNPACK_B",
                "F2FP.SATFINITE.E2M1.F32.PACK_AB_MERGE_C", "LDSM.16.M88.4", "LDSM.16.MT88.4",
                "LDGSTS.E.BYPASS.128", "DEPBAR.LE", "MUFU.EX2", "MUFU.RCP", "SHFL.BFLY",
                "F2IP.U8.F32.NTZ", "HMNMX2", "DFMA"):
@@ -186,18 +205,22 @@ def test_sm120_runtime_dispatch():
         assert lib.wan_gpu_sm_version() == 120
         info = lib.wan_gpu_last_jit_info().decode()
         assert ACTIVE in info, info
-        # Verify zero PTX JIT logs for all 9 replaced inference modules
+        assert lib.wan_gpu_ptx_modules_loaded() == 0
+        # Verify zero PTX JIT logs for the optional MXFP4 module
         assert "quant_act_mxfp4 shared_bytes=" not in info
         assert lib.wan_gpu_load_mxfp4() == 0
         assert lib.wan_gpu_load_mxfp4() == 0  # idempotent
-        # Check all 51 kernels (49 eager + 2 optional) have local_bytes == 0
-        for idx in range(51):
+        assert lib.wan_gpu_ptx_modules_loaded() == 0
+        assert lib.wan_gpu_load_nvfp4() == lib.wan_gpu_load_nvfp4() == 0
+        assert lib.wan_gpu_ptx_modules_loaded() == 0
+        # Check all 55 kernels (49 eager + 6 optional) have local_bytes == 0
+        for idx in range(55):
             local = C.c_int(-1)
             assert lib.wan_gpu_kernel_attribute(idx, 3, C.byref(local)) == 0
             assert local.value == 0, f"kernel {idx} local_bytes={local.value}"
     finally:
         assert lib.wan_gpu_shutdown() == 0
-    print("RUNTIME_DISPATCH_SM120_OK: active/ptx/env + 51/51 kernels local_bytes=0")
+    print("RUNTIME_DISPATCH_SM120_OK: active/ptx/env + 55/55 kernels local_bytes=0")
 
 
 if __name__ == "__main__":
