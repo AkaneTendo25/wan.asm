@@ -1,10 +1,10 @@
-; live_parse_cfg(rdi=ASCII, esi=length, rdx=11 dwords), returns 0 or -1.
+; live_parse_cfg(rdi=ASCII, esi=length, rdx=12 dwords), returns 0 or -1.
 ; Only recognized keys are parsed. Decimal lr accepts a signed exponent.
 default rel
 section .rodata
-lc_defaults: dd 28,4,0.0003,1337,0,0,0,1,1,1,40
+lc_defaults: dd 28,4,0.0003,1337,0,0,0,1,1,1,40,0
 lc_keys: db 'steps',0,'preview_every',0,'lr',0,'seed',0,'angle',0
-         db 'timesteps',0,'record',0,'save_lora',0,'save_previews',0,'audio',0,'max_record_frames',0,0
+         db 'timesteps',0,'record',0,'save_lora',0,'save_previews',0,'audio',0,'max_record_frames',0,'rotate_at',0,0
 lc_ten: dq 10.0
 section .text
 global live_parse_cfg
@@ -14,7 +14,7 @@ live_parse_cfg:
     lea r9,[rdi+rsi]
     mov rdi,rdx
     lea rsi,[lc_defaults]
-    mov ecx,11
+    mov ecx,12
     rep movsd
 .line:
     cmp r8,r9
@@ -105,7 +105,7 @@ live_parse_cfg:
     cmp r10d,6
     jb .put
     cmp r10d,10
-    je .put
+    jae .put
     cmp eax,1
     ja .bad
 .put:

@@ -37,6 +37,7 @@ lv_lora: resd 1
 lv_previews: resd 1
 lv_audio: resd 1
 lv_limit: resd 1
+lv_rotate_at: resd 1
 live_enc: resq 1
 live_mod: resq 1
 live_mod_size: resq 1
@@ -757,6 +758,14 @@ live_run:
     mov eax,[gt_step_idx]
     cmp eax,[gt_steps]
     jae .done
+    mov ecx,[lv_rotate_at]
+    test ecx,ecx
+    jz .check_rot
+    cmp eax,ecx
+    jne .check_rot
+    mov dword [lv_rotate_at],0
+    or byte [live_keys],2
+.check_rot:
     test byte [live_keys],2
     jz .pause
     and byte [live_keys],~2

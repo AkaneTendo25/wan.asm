@@ -247,16 +247,16 @@ render_hud:
 
 
 def test_config(hud):
-    values = (C.c_uint32 * 11)()
+    values = (C.c_uint32 * 12)()
     def parse(data):
         return hud.live_parse_cfg(data, len(data), values)
     assert parse(b"") == 0
     assert parse(b"\n") == 0
-    assert list(values) == [28, 4, 0x399d4952, 1337, 0, 0, 0, 1, 1, 1, 40]
+    assert list(values) == [28, 4, 0x399d4952, 1337, 0, 0, 0, 1, 1, 1, 40, 0]
     assert parse(b" #test\r\nsteps = 200 # last\r\npreview_every=0\nfuture=on\nseed=4294967295\n"
                  b"lr=5e-4\nangle=20\ntimesteps=uniform\nrecord=1\nsave_lora=0\nsave_previews=0\n"
-                 b"audio=0\nmax_record_frames=2") == 0
-    assert list(values) == [200, 0, 0x3a03126f, 4294967295, 20, 1, 1, 0, 0, 0, 2]
+                 b"audio=0\nmax_record_frames=2\nrotate_at=28") == 0
+    assert list(values) == [200, 0, 0x3a03126f, 4294967295, 20, 1, 1, 0, 0, 0, 2, 28]
     assert parse(b"timesteps=dmd4\nlr=0.0005") == 0
     for bad in (b"steps=201", b"steps=0", b"audio=2", b"lr=nan", b"timesteps=x", b"seed=4294967296"):
         assert parse(bad) != 0
