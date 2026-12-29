@@ -12,12 +12,6 @@ https://github.com/user-attachments/assets/4a4a6474-ee48-49d2-a161-f154f971d59b
 
 **OS-free UEFI CPU (`BOOTX64.EFI`, 266,240 bytes, 260 KiB):** the same NASM 3D demoscene UI and live HDA tracker audio running without an OS, captured directly from QEMU WHPX (10 vCPU on i5-12600KF, QMP framebuffer + Intel HDA `-audiodev wav`): 1x speed 3D menu, ~70x INT8 diffusion + 3D WanVAE timelapse (audio muted), and 1x speed 33-frame 832x480 playback via direct writes to the GOP-provided framebuffer. This capture uses INT8 DiT weights (1.49 GB) and the default precomputed prompt embedding (`T5 0` in telemetry; pressing `P` encodes custom prompts on-device with UMT5-XXL when `UMT5.WBIN` is present).
 
-<a id="live-self-trainer-demo"></a>
-
-https://github.com/user-attachments/assets/4973fb62-dabd-441e-a3e6-85a1a3280669
-
-**OS-free UEFI GPU Live Self-Trainer (`BOOTX64.EFI` on a physical GTX 1070, GP104, 16x timelapse of a 225.7 s capture, 1x tracker audio):** lossless 1024x768 GOP framebuffer capture (`record=1`) with no OS, no CUDA, and no external dataset. The CPU renders a 320x192 procedural Boing-style sphere scene and encodes it on-device with AVX2 TAEHV (`388 ms`), then direct `sm_61` SASS trains 30-layer rank-16 W8A32 QLoRA adapters (`300` matrices, `21.9M` trainable parameters) for 28 steps (`5.72 s/step`, `223.4 s` training / `225.7 s` total capture at VBIOS boot clocks, `43–45 °C`) with live 4-step DMD previews every 4 updates (`PSNR 8.88 -> 13.05 dB`, `MAE 76.96 -> 43.70`), live loss/GNORM telemetry, and a 5-channel `.MOD` oscilloscope accompanied by the embedded `examples/neon_highway.mod` soundtrack at 1x speed.
-
 <a id="lora-training-demos"></a>
 
 https://github.com/user-attachments/assets/23e8790e-936f-439a-a3f8-de4b8e99be72
@@ -27,6 +21,12 @@ https://github.com/user-attachments/assets/23e8790e-936f-439a-a3f8-de4b8e99be72
 https://github.com/user-attachments/assets/2641ab26-84ea-46f4-b174-e4ae2cdce048
 
 **LoRA before vs. after (same seed and prompt):** base Wan2.1-T2V-1.3B (left) vs. the LoRA adapter trained in `wan.asm` (right).
+
+<a id="live-self-trainer-demo"></a>
+
+https://github.com/user-attachments/assets/4973fb62-dabd-441e-a3e6-85a1a3280669
+
+**OS-free UEFI GPU Live Self-Trainer (`BOOTX64.EFI` on a physical GTX 1070, GP104, 16x timelapse of a 225.7 s capture, 1x tracker audio):** lossless 1024x768 GOP framebuffer capture (`record=1`) with no OS, no CUDA, and no external dataset. The CPU renders a 320x192 procedural Boing-style sphere scene and encodes it on-device with AVX2 TAEHV (`388 ms`), then direct `sm_61` SASS trains 30-layer rank-16 W8A32 QLoRA adapters (`300` matrices, `21.9M` trainable parameters) for 28 steps (`5.72 s/step`, `223.4 s` training / `225.7 s` total capture at VBIOS boot clocks, `43–45 °C`) with live 4-step DMD previews every 4 updates (`PSNR 8.88 -> 13.05 dB`, `MAE 76.96 -> 43.70`), live loss/GNORM telemetry, and a 5-channel `.MOD` oscilloscope accompanied by the embedded `examples/neon_highway.mod` soundtrack at 1x speed.
 
 - **Assembly runtime.** 50,094 lines of NASM (76 files) and 7,749 lines of PTX (14 files). The x86-64 CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) binaries are standalone. The Linux and Windows GPU builds use the CUDA Driver API (`libcuda.so.1` and `nvcuda.dll`, respectively).
 - **Runs without an OS.** The unified `BOOTX64.EFI` (266,240 bytes, 260 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The `BOOTX64_UEFI_BS.EFI` image (90,112 bytes, 88 KiB) keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
