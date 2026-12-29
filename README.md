@@ -18,6 +18,16 @@ https://github.com/user-attachments/assets/4973fb62-dabd-441e-a3e6-85a1a3280669
 
 **OS-free UEFI GPU Live Self-Trainer (`BOOTX64.EFI` on a physical GTX 1070, GP104, 16x timelapse of a 225.7 s capture, 1x tracker audio):** lossless 1024x768 GOP framebuffer capture (`record=1`) with no OS, no CUDA, and no external dataset. The CPU renders a 320x192 procedural Boing-style sphere scene and encodes it on-device with AVX2 TAEHV (`388 ms`), then direct `sm_61` SASS trains 30-layer rank-16 W8A32 QLoRA adapters (`300` matrices, `21.9M` trainable parameters) for 28 steps (`5.72 s/step`, `223.4 s` training / `225.7 s` total capture at VBIOS boot clocks, `43–45 °C`) with live 4-step DMD previews every 4 updates (`PSNR 8.88 -> 13.05 dB`, `MAE 76.96 -> 43.70`), live loss/GNORM telemetry, and a 5-channel `.MOD` oscilloscope accompanied by the embedded `examples/neon_highway.mod` soundtrack at 1x speed.
 
+<a id="lora-training-demos"></a>
+
+https://github.com/user-attachments/assets/23e8790e-936f-439a-a3f8-de4b8e99be72
+
+**Linux GPU LoRA training (`wan_gpu.asm.bin` on RTX 3090):** live terminal run log, loss curve, and VRAM trace while training a Wan2.1-T2V-1.3B LoRA adapter directly in assembly.
+
+https://github.com/user-attachments/assets/2641ab26-84ea-46f4-b174-e4ae2cdce048
+
+**LoRA before vs. after (same seed and prompt):** base Wan2.1-T2V-1.3B (left) vs. the LoRA adapter trained in `wan.asm` (right).
+
 - **Assembly runtime.** 50,094 lines of NASM (76 files) and 7,749 lines of PTX (14 files). The x86-64 CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) binaries are standalone. The Linux and Windows GPU builds use the CUDA Driver API (`libcuda.so.1` and `nvcuda.dll`, respectively).
 - **Runs without an OS.** The unified `BOOTX64.EFI` (266,240 bytes, 260 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The `BOOTX64_UEFI_BS.EFI` image (90,112 bytes, 88 KiB) keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
 - **Custom CPU and GPU kernels.** AVX2/FMA/AVX-VNNI GEMM, FlashAttention, Winograd 3D VAE, SentencePiece, and 24-layer UMT5-XXL on CPU (`wan.asm.bin`, 54,864 bytes, 53.578125 KiB static ELF64 with a `futex` thread pool). GPU kernels include 14 PTX modules, direct Pascal `sm_61` SASS, direct Ampere `sm_86` SASS for FP16/INT8 GEMM and FlashAttention, and direct Blackwell `sm_120` Pure-SASS covering all 55 kernels (36 inference, 15 LoRA training, 4 native NVFP4 QLoRA). No cuBLAS, cuDNN, CUTLASS, or BLAS dependencies.
@@ -309,15 +319,7 @@ build/wan_gpu.asm.bin --train --qlora-nvfp4 --weights build/wan_base_fp16.wbin \
   --train-steps 10 --seed 1337 --fixed-sample --save-lora style_nvfp4.safetensors
 ```
 
-`flash_attn_bwd.ptx` fits both dQ and dK/dV passes in 40 KiB of shared memory with 0 bytes of local memory spills. Combined `dA`/`dB` gradients match FP32 PyTorch at `cos_sim >= 0.9999995` on `WanTiny` and block 0 of `Wan1.3B` (individually, 30/40 tensors on `WanTiny` and 8/20 on block 0 exceed a 0.001 relative L2 threshold due to FP16 accumulation). Pass `--preview-after out.y4m` with standard inference flags to render a clip right after training.
-
-https://github.com/user-attachments/assets/23e8790e-936f-439a-a3f8-de4b8e99be72
-
-LoRA training directly in `wan_gpu.asm.bin` on an RTX 3090 (run log, loss and VRAM trace).
-
-https://github.com/user-attachments/assets/2641ab26-84ea-46f4-b174-e4ae2cdce048
-
-Same seed and prompt: base Wan2.1-T2V-1.3B (left) vs LoRA adapter trained in `wan.asm` (right).
+`flash_attn_bwd.ptx` fits both dQ and dK/dV passes in 40 KiB of shared memory with 0 bytes of local memory spills. Combined `dA`/`dB` gradients match FP32 PyTorch at `cos_sim >= 0.9999995` on `WanTiny` and block 0 of `Wan1.3B` (individually, 30/40 tensors on `WanTiny` and 8/20 on block 0 exceed a 0.001 relative L2 threshold due to FP16 accumulation). Pass `--preview-after out.y4m` with standard inference flags to render a clip right after training (see the [LoRA training and before/after demos at the top of this README](#lora-training-demos)).
 
 ## OS-free GPU execution (NVIDIA Pascal GP104)
 
