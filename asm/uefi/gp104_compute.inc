@@ -21,7 +21,7 @@ align 256, db 0
 %endif
 %include "gpu/sm61_kernels.asm"
 vec_end:
-%ifdef VA_USER
+%ifdef GP104_FW
 %if (vec_end - vec_add_sm61) > (VA_USER - VA_CODE)
     %error SASS kernel blob exceeds VA_CODE..VA_USER aperture
 %endif
@@ -44,6 +44,7 @@ vec_cbuf:
     times 0x140-($-vec_cbuf) db 0
     dq VA_A,VA_B,VA_C,4096
     times 512-($-vec_cbuf) db 0
+; DMA_INCR on subchannel 1. CE uses a separate binding on subchannel 4.
 %define INC1(m,n) (0x20002000 | ((n)<<16) | ((m)>>2))
 compute_pb:
     dd INC1(0,1),0xc1c0
@@ -182,22 +183,33 @@ dispatch_vec:
     jc .failed
 %endif
 %ifdef GP104_UNIFIED
+    call gp104_read_pwm
+    show 'THERM_PWM0=',[gp_pwm_therm]
+    show 'PMGR_PWM0=',[gp_pwm_pmgr]
     cmp byte [gp_vae_mode],0
     jne gp104_vae_run
     cmp byte [gp_train_mode],0
-    jne gp104_train_run
-    jmp gp104_dit_run
+    je gp104_dit_run
+%ifdef GP104_LIVE
+    cmp byte [live_mode],0
+    jne live_run
+%endif
+    jmp gp104_train_run
 %endif
     ret
 %endif
 
 %ifdef GP104_VA64
+GP_CHUNK equ 0x800000
 ; One outstanding GPFIFO entry. PB and QMD may only be reused after the
 ; engine's sysmem release. The compute probe left GP_PUT at 1 on this same GR/CE runlist.
 section .bss
 ; Separate working descriptor so reseeding always starts with vec_add.
 qmd: resb 256
 cbuf: resb 512
+%if cbuf-qmd != 256 || $-qmd != 768
+    %error GP104 QMD and CB0 must be contiguous
+%endif
 section .text
 ; eax=program byte offset, edx=registers, ecx=static shared bytes.
 ; cbuf contains block.xyz, grid.xyz and up to 24 64-bit arguments (0x140..0x1FF).
@@ -353,6 +365,7 @@ gp104_pack_qmd:
 %ifndef GP104_LAYOUT_ONLY
 section .bss
 gp_put: resd 1
+gp_idle_hook: resq 1
 dispatch_rsp: resq 1
 dispatch_id: resd 1
 dispatch_t0: resq 1
@@ -384,7 +397,7 @@ gp104_copy:
 .chunk:
     test r11d,r11d
     jz .done
-    mov edx,0x800000
+    mov edx,GP_CHUNK
     cmp r11d,edx
     cmovb edx,r11d
     mov [bulk_pb+12*4],edx
@@ -605,30 +618,29 @@ gp_submit:
     shl rdx,32
     or rax,rdx
     mov [dispatch_t0],rax
-    pop rdx
     mov rcx,16000000000
 .wait:
     pause
     cmp dword [r14+SEM+64],0xc1c0beef
     je .done
+    test ecx,4095
+    jnz .again
+    cmp qword [gp_idle_hook],0
+    je .faults
+    call gp_call_idle
+.faults:
     test ecx,0xffff
     jnz .again
-    mov eax,[r15+0x259c]
-    or eax,[r15+0x400108]
-    jnz gp_dispatch_error
-%ifdef GP104_UNIFIED
-    mov rax,[tsc_ms]
-    test rax,rax
-    jz .again
-    push rdx
-    imul rax,120000
-    mov rdi,rax
+    call gp_check_faults
+%ifdef GP104_FW
     rdtsc
     shl rdx,32
     or rax,rdx
     sub rax,[dispatch_t0]
-    pop rdx
-    cmp rax,rdi
+    imul rdx,[tsc_ms],120000
+    test rdx,rdx
+    jz .again
+    cmp rax,rdx
     jae gp_dispatch_error
 %endif
 .again:
@@ -636,15 +648,83 @@ gp_submit:
     jnz .wait
     jmp gp_dispatch_error
 .done:
+    pop rdx
     mfence
+%ifdef GP104_LIVE
+    ; Short submissions may never reach the long-wait polling interval.
+    test byte [gp_put],63
+    jnz .refresh
+    cmp qword [gp_idle_hook],0
+    je .refresh
+    call gp_call_idle
+.refresh:
+    cmp byte [live_refresh],0
+    jne live_refresh_done
+%endif
     ret
+
+; Each submission has already completed. Check faults at phase boundaries.
+gp104_sync:
+    mfence
+gp_check_faults:
+    push rbx
+    mov ebx,[pbdma]
+    mov eax,[r15+0x2100]
+    and eax,0x3fffffff
+    or eax,[r15+0x259c]
+    or eax,[r15+0x400100]
+    or eax,[r15+0x400108]
+    or eax,[r15+rbx+0x40108]
+    or eax,[r15+rbx+0x40148]
+    pop rbx
+    jnz gp_dispatch_error
+    ret
+
+; Non-reentrant x64 callback. Preserve volatile registers and shadow space.
+gp_call_idle:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    sub rsp,32+512
+    fxsave64 [rsp+32]
+    call [gp_idle_hook]
+    fxrstor64 [rsp+32]
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
 gp_dispatch_error:
     mov rsp,[dispatch_rsp]
+    call gr_idle
     show 'DIT_DISPATCH=',[dispatch_id]
     show 'GP_PUT=',[gp_put]
     show 'GP_GET=',[r14+USERD+0x88]
     jmp dispatch_vec.failed
 %ifdef GP104_UNIFIED
+gp104_abort_run:
+    mov rsp,[dispatch_rsp]
+    call gp104_sync
+    call gr_idle
+    jc gp_dispatch_error
+    ret
 %include "uefi/gp104_dit.inc"
 %include "uefi/gp104_train.inc"
 %include "uefi/gp104_vae.inc"

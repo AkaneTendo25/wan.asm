@@ -19,6 +19,9 @@ nh_depth: resd 1
 nh_dt: resd 1
 nh_type: resd 1
 nh_n: resd 1
+nh_down2: resd 1
+nh_input_w: resd 1
+nh_input_h: resd 1
 
 section .text
 %include "kernels/winograd.asm"
@@ -356,6 +359,8 @@ nh_conv:
  call nh_head
  restore
 .internal:
+ cmp dword [nh_down2],0
+ jne .ordinary
  test r9d,15
  jnz .ordinary
  test r8d,15
@@ -384,6 +389,13 @@ nh_conv:
  xor ebx,ebx
  cmp eax,ebp
  je .direct
+ mov ecx,[nh_down2]
+ mov edx,[wv_w]
+ shl edx,cl
+ mov [nh_input_w],edx
+ mov edx,[wv_h]
+ shl edx,cl
+ mov [nh_input_h],edx
  mov eax,NH_FLOATS/48
  xor edx,edx
  div dword [nh_depth]
@@ -494,6 +506,9 @@ nh_im2col:
  add eax,r12d
  xor edx,edx
  div dword [wv_w]
+ mov ecx,[nh_down2]
+ shl eax,cl
+ shl edx,cl
  mov ebp,eax
  mov ebx,edx
  xor r8d,r8d
@@ -510,15 +525,17 @@ nh_im2col:
  xor ecx,ecx
  test r9,r9
  jz .pad
- cmp r11d,[wv_h]
+ cmp r11d,[nh_input_h]
  jae .pad
- cmp edx,[wv_w]
+ cmp edx,[nh_input_w]
  jae .pad
  mov eax,r11d
- imul eax,[wv_w]
+ imul eax,[nh_input_w]
  add eax,edx
  imul rax,r14
  lea rsi,[r9+rax*4]
+ cmp r14d,3
+ je .rgb
 .copy:
  vmovups ymm1,[rsi+rcx*4]
  vmovups [rdi+rcx*4],ymm1
@@ -526,11 +543,24 @@ nh_im2col:
  cmp ecx,r14d
  jb .copy
  jmp .next
+.rgb:
+ vmovq xmm1,[rsi]
+ vmovq [rdi],xmm1
+ mov eax,[rsi+8]
+ mov [rdi+8],eax
+ jmp .next
 .pad:
+ cmp r14d,3
+ je .rgb_pad
+.vectors:
  vmovups [rdi+rcx*4],ymm0
  add ecx,8
  cmp ecx,r14d
- jb .pad
+ jb .vectors
+ jmp .next
+.rgb_pad:
+ vmovq [rdi],xmm0
+ vmovss [rdi+8],xmm0
 .next:
  lea rdi,[rdi+r14*4]
  inc edx

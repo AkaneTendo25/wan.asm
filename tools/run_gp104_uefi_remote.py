@@ -3,7 +3,6 @@ import argparse
 import base64
 import hashlib
 import os
-import shutil
 from pathlib import Path
 import re
 import subprocess
@@ -32,14 +31,12 @@ def configure(parser, args):
         parser.error("--usb-drive must be a drive letter")
     args.drive = args.usb_drive[0].upper()
     args.check = CHECK.replace("@DRIVE@", args.drive).replace("@LABEL@", args.usb_label.replace("'", "''"))
-    args.ssh_bin = args.ssh_bin or shutil.which("ssh")
-    if not args.ssh_bin:
-        parser.error("ssh not found, set WAN_SSH_BIN")
-    args.scp = shutil.which("scp", path=str(Path(args.ssh_bin).parent)) or shutil.which("scp")
-    if not args.scp:
-        parser.error("scp not found")
-    args.options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "IdentitiesOnly=yes",
-                    "-i", args.ssh_key]
+    if __package__:
+        from .remote_ssh import configure_ssh
+    else:
+        from remote_ssh import configure_ssh
+
+    configure_ssh(parser, args)
     args.volume = f"{args.remote_host}:{args.drive}:/"
 
 
@@ -59,8 +56,76 @@ def transfer(args, source, destination, timeout=60):
                     source, destination], check=True, timeout=timeout)
 
 
+def _remove_usb_files(args, *names):
+    return [
+        f"if (Test-Path -LiteralPath '{args.drive}:\\{name}' -PathType Leaf) "
+        f"{{Remove-Item -LiteralPath '{args.drive}:\\{name}'}}" for name in names
+    ]
+
+
+def stage_live_inputs(args):
+    """Reuse USB inputs unless local replacements were specified."""
+    cfg = (args.live_cfg.read_bytes() if args.live_cfg is not None else
+           args.live_cfg_text.encode("ascii") if args.live_cfg_text is not None else b"")
+    if not cfg:
+        cfg = b"\n"  # Nonempty marker, firmware defaults.
+    cfg.decode("ascii")
+    if len(cfg) > 4095 or b"\0" in cfg:
+        raise ValueError("Invalid LIVE_TRAIN.CFG length or NUL")
+    inputs = {"WAN.WBIN": (args.wan_wbin, (1487859648,)),
+              "TAEHV_ENC.WBIN": (args.taehv_enc, (2949824,)),
+              "TAEHV.WBIN": (args.taehv, (19717056, 10056128)),
+              "PROMPT.F32": (args.prompt, range(16384, 8388609, 16384))}
+    prepare = _remove_usb_files(args, "GP104.ARM", "LIVE_TRAIN.CFG", "VAE_RUN.ARM")
+    checks = []
+    for name, (path, sizes) in inputs.items():
+        if path and path.stat().st_size not in sizes:
+            raise ValueError(f"Invalid size of {path}")
+        condition = ("$n -lt 16384 -or $n -gt 8388608 -or ($n % 16384)" if name == "PROMPT.F32"
+                     else "$n -notin @(" + ",".join(map(str, sizes)) + ")")
+        check = (f"$n=(Get-Item -LiteralPath '{args.drive}:\\{name}').Length\n"
+                 f"if ({condition}) {{throw 'Invalid {name}'}}")
+        if path is None:
+            prepare.append(check)
+        checks.append(check)
+    prepare.extend(_remove_usb_files(args, "LIVE_CAP.BIN", "LIVE_AUD.PCM", "LORA_OUT.ST", "PREVIEW.F32"))
+    remote(args, args.check + "\n".join(prepare))
+    for name, (path, _) in inputs.items():
+        if path:
+            transfer(args, path, args.volume + name, timeout=1800)
+    encoded = base64.b64encode(cfg).decode("ascii")
+    checks.append(f"[IO.File]::WriteAllBytes('{args.drive}:\\LIVE_TRAIN.CFG', "
+                  f"[Convert]::FromBase64String('{encoded}'))")
+    remote(args, args.check + "\n".join(checks))
+
+
+def live_artifacts(text):
+    flags = re.findall(r"^LIVE_RECORD=([01]) LIVE_SAVE_LORA=([01]) LIVE_SAVE_PREVIEWS=([01])$", text, re.M)
+    if len(flags) != 1:
+        raise ValueError("Missing or repeated live export flags")
+    record, lora, preview = map(int, flags[0])
+    files = {}
+    if preview:
+        files["PREVIEW.F32"] = preview_metadata(text)
+        if files["PREVIEW.F32"][0] != 61440:
+            raise ValueError("Invalid live latent size")
+    for name, size, crc, enabled in (
+            ("LORA_OUT.ST", "LORA_OUT", "LORA", lora),
+            ("LIVE_CAP.BIN", "LIVE_CAP", "LIVE_CAP", record),
+            ("LIVE_AUD.PCM", "LIVE_AUD", "LIVE_AUD", record)):
+        if not enabled:
+            continue
+        match = re.search(rf"^{size}_BYTES=([1-9]\d*) {crc}_CRC32_DISK=([0-9A-F]{{8}})$", text, re.M)
+        if not match or name + "_OK" not in text.splitlines():
+            raise ValueError(f"Missing checked {name}")
+        if lora and crc == "LORA" and f"LORA_CRC32_MEM={match[2]}" not in text.splitlines():
+            raise ValueError("Inconsistent LoRA CRC32")
+        files[name] = int(match[1]), int(match[2], 16)
+    return files
+
+
 def stage_train_inputs(args):
-    """Disarm stale ARM, stage TRAIN.DAT / TRAIN.CFG onto USB root, and remove stale LORA_OUT.ST."""
+    """Disarm stale ARM, stage TRAIN.DAT / TRAIN.CFG onto USB root, and remove stale outputs."""
     disarm = (
         f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\VAE_RUN.ARM') {{ "
         f"if (Test-Path -LiteralPath $f -PathType Leaf) {{ Remove-Item -LiteralPath $f }} }}"
@@ -70,10 +135,7 @@ def stage_train_inputs(args):
         transfer(args, args.train_dat, args.volume + "TRAIN.DAT", timeout=300)
     if args.train_cfg:
         transfer(args, args.train_cfg, args.volume + "TRAIN.CFG", timeout=60)
-    lines = [
-        f"if (Test-Path -LiteralPath '{args.drive}:\\LORA_OUT.ST' -PathType Leaf) "
-        f"{{ Remove-Item -LiteralPath '{args.drive}:\\LORA_OUT.ST' }}"
-    ]
+    lines = _remove_usb_files(args, "LORA_OUT.ST", "PREVIEW.F32")
     if args.remote_train_dat:
         src = args.remote_train_dat.replace("'", "''")
         lines.append(f"Copy-Item -LiteralPath '{src}' -Destination '{args.drive}:\\TRAIN.DAT' -Force")
@@ -106,7 +168,7 @@ def clean_dit_inputs(args):
 
 
 def stage_vae_inputs(args):
-    """Stage \VAE_RUN.ARM and verify \WAN_VAE.WBIN + \GPU_LAT.F32 on USB root."""
+    r"""Stage \VAE_RUN.ARM and verify \WAN_VAE.WBIN + \GPU_LAT.F32 on USB root."""
     t_dim, h_dim, w_dim = (int(x) for x in args.vae_dims.lower().split("x"))
     lines = [
         f"foreach ($f in '{args.drive}:\\GP104.ARM','{args.drive}:\\TRAIN.DAT','{args.drive}:\\TRAIN.CFG','{args.drive}:\\GPU_RGB.F32') {{",
@@ -165,13 +227,22 @@ Write-Output "USB FAT32 ARM=$armed"
     print(remote(args, args.check + script))
 
 
+def preview_metadata(text):
+    previews = re.findall(r"^PREVIEW_STEP=(\d+) PREVIEW_MS=\d+ PREVIEW_CRC32=([0-9A-F]{8})$", text, re.M)
+    disk = re.search(r"^PREVIEW_BYTES=([1-9]\d*) PREVIEW_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
+    if (not previews or previews[0][0] != "0" or not disk or disk[2] != previews[-1][1]
+            or "PREVIEW.F32_OK" not in text.splitlines()):
+        raise ValueError("Missing or inconsistent PREVIEW.F32, check preview_every in TRAIN.CFG")
+    return int(disk[1]), int(disk[2], 16)
+
+
 def validate(text, expect="dma"):
     markers = ("stage=PRE_GPU", "VRAM_MIB=8192", "VRAM_8192_OK", "PRAMIN_RW_OK",
                "BAR1_RW_OK", "BAR2_MMU_OK", "DMA_CE_CRC_OK",
                "Firmware BARs restored", "firmware restored")
-    if expect in ("acr", "compute", "dit", "train", "vae"):
+    if expect in ("acr", "compute", "dit", "train", "vae", "live"):
         markers += ("GP104_FW_CRC_OK", "ACR_PASS", "PGRAPH_0xC1C0_BOUND", "Cold reset")
-    if expect in ("compute", "dit", "train", "vae"):
+    if expect in ("compute", "dit", "train", "vae", "live"):
         markers += ("VEC_ADD_CHECKED=4096 MISMATCH=0", "SM61_COMPUTE_VEC_ADD_OK")
     if expect == "dit":
         markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
@@ -180,6 +251,9 @@ def validate(text, expect="dma"):
         markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
                     "TRAIN_INPUT_OK", "TRAIN_WEIGHTS_OK", "TRAIN_INIT_OK",
                     "TRAIN_START", "TRAIN_OK", "LORA_OUT.ST_OK")
+    if expect == "live":
+        markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
+                    "LIVE_INPUT_OK", "LIVE_TRAIN_OK")
     if expect == "vae":
         markers += ("Auto-mode armed: self-disarmed \\EFI\\BOOT\\BOOTX64.EFI",
                     "VA64_PROBE_OK", "VAE_INPUT_OK", "VAE_WEIGHTS_OK",
@@ -188,7 +262,7 @@ def validate(text, expect="dma"):
     crc = re.search(r"^CRC32_SRC=([0-9A-F]{8}) CRC32_DST=([0-9A-F]{8})$", text, re.M)
     if not crc or crc[1] != crc[2] or crc[1] != "40FC470B":
         missing.append("matching CRC32")
-    if expect in ("compute", "dit", "train", "vae"):
+    if expect in ("compute", "dit", "train", "vae", "live"):
         sequence = ("GRCTX_SIZE=000B8B00", "FECS_BIND_OK", "FECS_GOLDEN_OK",
                     "PGRAPH_0xC1C0_BOUND", "VEC_ADD_CHECKED=4096 MISMATCH=0",
                     "SM61_COMPUTE_VEC_ADD_OK", "GR_CHANNEL_STOPPED", "ACR_UNLOAD_OK",
@@ -201,21 +275,54 @@ def validate(text, expect="dma"):
             if (len(times) != 4 or len(total) != 1 or times[-1] > int(total[0])
                     or any(a >= b for a, b in zip([0, *times], times))):
                 missing.append("four timed steps")
-        elif expect == "train":
+        elif expect in ("train", "live"):
             sequence = (*sequence[:6], "TRAIN_WEIGHTS_OK", "TRAIN_INIT_OK", "TRAIN_START", "TRAIN_OK",
                         *sequence[6:-1], "LORA_OUT.ST_OK", "Cold reset")
             steps = re.findall(
-                r"^TRAIN_STEP=(\d+) LOSS_E6=(\d+) GNORM_E6=(\d+) TRAIN_STEP_MS=(\d+)$", text, re.M
+                r"^TRAIN_STEP=(\d+) LOSS_E6=(\d+) GNORM_E6=(\d+) TRAIN_STEP_MS=(\d+)(?: TEMP_C=(\d+))?$", text, re.M
             )
             total = re.findall(r"^TRAIN_TOTAL_MS=([1-9]\d*)$", text, re.M)
             step_ms = [int(s[3]) for s in steps]
-            if (not steps or [int(s[0]) for s in steps] != list(range(1, len(steps) + 1))
+            early = expect == "live" and "LIVE_EARLY_EXIT" in text.splitlines()
+            if ((not steps and not early) or len(steps) != len(re.findall(r"^TRAIN_STEP=", text, re.M))
+                    or any(s[4] and int(s[4]) > 80 for s in steps)
+                    or [int(s[0]) for s in steps] != list(range(1, len(steps) + 1))
                     or len(total) != 1 or any(ms <= 0 for ms in step_ms)
                     or sum(step_ms) > int(total[0])):
                 missing.append("sequential timed train steps")
+            if expect == "live":
+                sequence = (*sequence[:-2], "LIVE_TRAIN_OK", "Cold reset")
+                previews = [int(x) for x in re.findall(
+                    r"^PREVIEW_STEP=(\d+) PREVIEW_MS=\d+ PREVIEW_CRC32=[0-9A-F]{8}$", text, re.M)]
+                completed = 0
+                for line in text.splitlines():
+                    if line.startswith("TRAIN_STEP="):
+                        completed += 1
+                    elif line.startswith("PREVIEW_STEP=") and not line.startswith(f"PREVIEW_STEP={completed} "):
+                        missing.append("preview after matching train step")
+                        break
+                if (not previews or previews[0] != 0 or previews[-1] != len(steps)
+                        or previews != sorted(set(previews)) or len(steps) > 200
+                        or any(not s[4] for s in steps)
+                        or not re.search(r"^LIVE_ENC_MS=\d+ LIVE_TARGET_CRC32=[0-9A-F]{8}$", text, re.M)):
+                    missing.append("live encoder, temperature and ordered previews")
+                schedule = re.findall(r"^LIVE_STEPS=(\d+) LIVE_PREVIEW_EVERY=(\d+)$", text, re.M)
+                if len(schedule) != 1:
+                    missing.append("configured live schedule")
+                else:
+                    planned, every = map(int, schedule[0])
+                    expected = {0, len(steps)}
+                    if every:
+                        expected.update(range(every, len(steps), every))
+                    if (not 1 <= planned <= 200 or len(steps) > planned
+                            or (not early and len(steps) != planned) or previews != sorted(expected)):
+                        missing.append("configured live schedule")
+                live_artifacts(text)
+            elif "PREVIEW_STEP=" in text:
+                preview_metadata(text)
             mem_crc = re.search(r"^LORA_CRC32_MEM=([0-9A-F]{8})$", text, re.M)
             disk_crc = re.search(r"^LORA_OUT_BYTES=([1-9]\d*) LORA_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
-            if not mem_crc or not disk_crc or mem_crc[1] != disk_crc[2]:
+            if expect == "train" and (not mem_crc or not disk_crc or mem_crc[1] != disk_crc[2]):
                 missing.append("matching LORA_OUT.ST CRC32")
         elif expect == "vae":
             sequence = (*sequence[:6], "VA64_PROBE_OK", "VAE_WEIGHTS_OK", "VAE_START", "VAE_OK",
@@ -231,10 +338,12 @@ def validate(text, expect="dma"):
         lines = [line.removeprefix("[gp104] ") for line in text.splitlines()]
         if [line for line in lines if line in sequence] != list(sequence):
             missing.append("ordered GR dispatch and teardown")
-    if expect in ("acr", "compute", "dit", "train", "vae"):
+    if expect in ("acr", "compute", "dit", "train", "vae", "live"):
         faults = ("GR_INCOMPLETE", "ACR_INCOMPLETE", "Runlist drain timeout", "SEC2 unload timeout")
-        if expect == "train":
-            faults += ("TRAIN_INPUT_ERROR", "TRAIN_WEIGHTS_ERROR", "TRAIN_ARENA_OVERFLOW",
+        if expect in ("train", "live"):
+            faults += ("LIVE_INPUT_ERROR", "PREVIEW_NONFINITE", "LIVE_ENCODER_ERROR", "THERM_TRIP_C=", "THERM_SENSOR_INVALID",
+                       "LIVE_CAP.BIN_WRITE_ERROR", "LIVE_AUD.PCM_WRITE_ERROR",
+                       "TRAIN_INPUT_ERROR", "TRAIN_WEIGHTS_ERROR", "TRAIN_ARENA_OVERFLOW",
                        "TRAIN_NONFINITE", "LORA_OUT.ST_WRITE_ERROR", "LORA_OUT.ST_CRC_MISMATCH")
         elif expect == "vae":
             faults += ("VAE_INPUT_ERROR", "VAE_WEIGHTS_ERROR", "VAE_ARENA_OVERFLOW",
@@ -243,6 +352,13 @@ def validate(text, expect="dma"):
             missing.append("clean shutdown")
     if "VECTOR " in text or missing:
         raise SystemExit(f"Probe incomplete or faulted. Missing {missing}")
+
+
+def _verify_lora(args, lora, blob):
+    verify_script = Path(__file__).with_name("verify_lora_comfy.py")
+    if verify_script.is_file():
+        rank = _resolve_lora_rank(args, blob)
+        subprocess.run([sys.executable, str(verify_script), str(lora), "--rank", str(rank)], check=True)
 
 
 def fetch(args):
@@ -259,6 +375,17 @@ def fetch(args):
         transfer(args, args.volume + "GPU_LAT.F32", latent)
         if latent.stat().st_size != 1996800:
             raise ValueError("Invalid DiT latent length")
+    elif expect == "live":
+        for name, (size, crc) in live_artifacts(text).items():
+            dest = {"LORA_OUT.ST": args.lora_out, "PREVIEW.F32": args.preview_out}.get(name) or log.with_name(name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            transfer(args, args.volume + name, dest, timeout=600)
+            blob = dest.read_bytes()
+            if len(blob) != size or zlib.crc32(blob) != crc:
+                raise ValueError(f"{name} length or CRC32 mismatch")
+            if name == "LORA_OUT.ST":
+                _verify_lora(args, dest, blob)
+            print(f"Verified {dest} bytes={size} crc32={crc:08X}")
     elif expect == "train":
         disk_m = re.search(r"^LORA_OUT_BYTES=([1-9]\d*) LORA_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
         expected_bytes, expected_crc = int(disk_m[1]), int(disk_m[2], 16)
@@ -272,10 +399,15 @@ def fetch(args):
         if actual_crc != expected_crc:
             raise ValueError(f"LORA_OUT.ST CRC32 mismatch: got {actual_crc:08X}, expected {expected_crc:08X}")
         print(f"LORA_OUT_VERIFIED path={lora} bytes={len(blob)} crc32={actual_crc:08X}")
-        verify_script = Path(__file__).with_name("verify_lora_comfy.py")
-        if verify_script.is_file():
-            rank = _resolve_lora_rank(args, blob)
-            subprocess.run([sys.executable, str(verify_script), str(lora), "--rank", str(rank)], check=True)
+        if args.preview_out:
+            size, crc = preview_metadata(text)
+            args.preview_out.parent.mkdir(parents=True, exist_ok=True)
+            transfer(args, args.volume + "PREVIEW.F32", args.preview_out)
+            preview = args.preview_out.read_bytes()
+            if len(preview) != size or zlib.crc32(preview) != crc:
+                raise ValueError("PREVIEW.F32 length or CRC32 mismatch")
+            print(f"PREVIEW_VERIFIED path={args.preview_out} bytes={size} crc32={crc:08X}")
+        _verify_lora(args, lora, blob)
     elif expect == "vae":
         disk_m = re.search(r"^VAE_RGB_BYTES=([1-9]\d*) VAE_RGB_CRC32_DISK=([0-9A-F]{8})$", text, re.M)
         expected_bytes, expected_crc = int(disk_m[1]), int(disk_m[2], 16)
@@ -343,7 +475,7 @@ def main():
     arm.add_argument("--no-arm", action="store_true")
     parser.add_argument("--efi", type=Path)
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--expect", choices=("dma", "acr", "compute", "dit", "train", "vae"), default="compute")
+    parser.add_argument("--expect", choices=("dma", "acr", "compute", "dit", "train", "vae", "live"), default="compute")
     parser.add_argument("--vae-dims", default="5x60x104", help="Latent TxHxW written to USB:\\VAE_RUN.ARM")
     parser.add_argument("--remote-vae-wbin", help="Remote Windows path to copy as USB:\\WAN_VAE.WBIN")
     parser.add_argument("--remote-latent", help="Remote Windows path to copy as USB:\\GPU_LAT.F32")
@@ -353,7 +485,14 @@ def main():
     parser.add_argument("--remote-train-dat", help="Remote Windows path on target host to copy as USB:\\TRAIN.DAT")
     parser.add_argument("--train-cfg", type=Path, help="Local ASCII TRAIN.CFG to upload as USB:\\TRAIN.CFG")
     parser.add_argument("--train-cfg-text", help="Inline ASCII TRAIN.CFG content to write as USB:\\TRAIN.CFG")
+    parser.add_argument("--live-train", action="store_true", help="Select unified live trainer")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--live-cfg", type=Path)
+    live.add_argument("--live-cfg-text")
+    for flag in ("wan-wbin", "taehv-enc", "taehv", "prompt"):
+        parser.add_argument("--" + flag, type=Path, help="Local live input, otherwise reuse USB copy")
     parser.add_argument("--rank", type=int, help="Expected LoRA rank for verify_lora_comfy.py")
+    parser.add_argument("--preview-out", type=Path, help="Download and verify the last TRAIN.CFG preview")
     parser.add_argument("--lora-out", type=Path, help="Local output path for fetched USB:\\LORA_OUT.ST")
     parser.add_argument("--remote-host", default=os.getenv("WAN_REMOTE_HOST"))
     parser.add_argument("--remote-python", default=os.getenv("WAN_REMOTE_PYTHON", "python"))
@@ -363,6 +502,13 @@ def main():
     parser.add_argument("--usb-label", default=os.getenv("WAN_USB_LABEL"))
     parser.add_argument("--log-out", type=Path, default=os.getenv("WAN_LOG_OUT") or ROOT / "build/gp104.log")
     args = parser.parse_args()
+    if args.live_train:
+        if args.expect not in ("compute", "live"):
+            parser.error("--live-train conflicts with --expect")
+        args.expect = "live"
+    if args.expect != "live" and any((args.live_cfg, args.live_cfg_text is not None, args.wan_wbin,
+                                      args.taehv_enc, args.taehv, args.prompt)):
+        parser.error("Live input flags require --live-train")
     configure(parser, args)
     if (args.arm or args.no_arm) and not args.stage_only:
         parser.error("Use --arm/--no-arm only with --stage-only")
@@ -371,18 +517,23 @@ def main():
     if args.train_cfg and args.train_cfg_text is not None:
         parser.error("Pass at most one of --train-cfg or --train-cfg-text")
     if args.expect != "train" and any(
-        v is not None for v in (args.train_dat, args.remote_train_dat, args.train_cfg, args.train_cfg_text)
+        v is not None for v in (args.train_dat, args.remote_train_dat, args.train_cfg, args.train_cfg_text, args.preview_out if args.expect != "live" else None)
     ):
         parser.error("Training input flags require --expect train")
     if args.rank is not None and not (1 <= args.rank <= 16):
         parser.error("Expected --rank in 1..16")
     if args.timeout is None:
-        args.timeout = 2400 if args.expect == "train" else (2100 if args.expect == "dit" else (600 if args.expect == "vae" else 360))
+        args.timeout = 2400 if args.expect in ("live", "train") else (2100 if args.expect == "dit" else (600 if args.expect == "vae" else 360))
     if args.timeout <= 0:
         parser.error("Expected positive timeout")
     if args.fetch_log:
         return fetch(args)
-    default_efi = EFI.with_name("BOOTX64.EFI") if args.expect in ("dit", "train", "vae") else EFI
+    default_efi = EFI.with_name("BOOTX64.EFI") if args.expect in ("dit", "train", "vae", "live") else EFI
+    if args.expect == "live":
+        stage_live_inputs(args)
+    elif args.expect in ("train", "vae", "dit"):
+        remote(args, args.check + rf"if (Test-Path -LiteralPath '{args.drive}:\LIVE_TRAIN.CFG') "
+               rf"{{Remove-Item -LiteralPath '{args.drive}:\LIVE_TRAIN.CFG'}}")
     if args.expect == "train":
         stage_train_inputs(args)
     elif args.expect == "vae":

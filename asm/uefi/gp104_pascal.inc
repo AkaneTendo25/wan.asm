@@ -241,6 +241,7 @@ section .text
     call hex8
     call newline
 %endmacro
+%include "uefi/gp104_clk.inc"
 %macro aperture 4
     cmp ebx,0x24
     ja %%bad
@@ -356,6 +357,13 @@ probe_gpu:
     jne .test
     line 'VRAM_8192_OK'
 .test:
+%ifdef GP104_FW
+%ifndef GP104_UNIFIED
+    call gp104_clock_probe
+%endif
+%endif
+    call gp104_therm_guard
+    jc .too_hot
     mov [gp_vram_mib],ebx
 %ifdef GP104_VA64
     ; Trim PD1[1..13] and CHANNEL va_limit dynamically for cards with < 8 GiB VRAM.
@@ -492,6 +500,8 @@ probe_gpu:
     show 'HOST_SRC=',[r14+SRC]
     show 'BAR1_USER=',[r12+VA_USER+0x1fc]
     jmp .bad
+.too_hot:
+    ret
 .command:
     line 'PCI_COMMAND memory/bus master disabled'
     jmp .invalid
@@ -635,8 +645,13 @@ wait_bars:
     mov [r15+0x100cb8],eax
     mov dword [r15+0x100cec],0
     mov eax,0x80000001
+%ifdef GP104_LIVE
+    cmp byte [live_fw_window],0
+    jne .all
+%endif
     cmp byte [changed],3
     jae .issue
+.all:
     or al,2                       ; ALL_PDB on firmware restore
 .issue:
     mov [r15+0x100cbc],eax

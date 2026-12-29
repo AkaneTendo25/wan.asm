@@ -38,6 +38,13 @@ mod_tick: resd 1
 mod_jump: resd 1
 mod_break: resd 1
 mod_echo: resd 2
+mod_state_end:
+%ifdef UEFI
+%ifndef UEFI_BS
+; One signed sample per voice per PCM frame for the live scope.
+mod_scope: resb 44100*30*5
+%endif
+%endif
 section .text
 ; rdi PCM, rsi module, rdx exact file size. Validate every referenced
 ; pattern and sample extent before exposing any pointer to the mixer.
@@ -45,6 +52,18 @@ tracker_render:
     save
     mov [mod_base],rsi
     mov [mod_output],rdi
+    mov dword [pcm_bytes],0
+    lea rdi,[mod_voices]
+    xor eax,eax
+    mov ecx,mod_state_end-mod_voices
+    rep stosb
+%ifdef UEFI
+%ifndef UEFI_BS
+    lea rdi,[mod_scope]
+    mov ecx,44100*30*5
+    rep stosb
+%endif
+%endif
     cmp rdx,1084
     jb .done
     mov dword [mod_channels],4
@@ -176,10 +195,12 @@ tracker_render:
     cmp ebp,4
     jne .pan
     sar eax,1
+    call mod_scope_sample
     add r9d,eax
     add r8d,eax
     jmp .next
 .pan:
+    call mod_scope_sample
     cmp ebp,1
     je .right
     cmp ebp,2
@@ -249,6 +270,23 @@ tracker_render:
     mov [pcm_bytes],r12d
 .done:
     restore
+
+mod_scope_sample:
+%ifdef UEFI
+%ifndef UEFI_BS
+    mov rdx,r12
+    sub rdx,[mod_output]
+    shr rdx,2
+    lea rdx,[rdx+rdx*4]
+    add rdx,rbp
+    lea rcx,[mod_scope]
+    push rax
+    sar eax,6
+    mov [rcx+rdx],al
+    pop rax
+%endif
+%endif
+    ret
 
 ; rbx voice, rsi four-byte cell
 mod_update:

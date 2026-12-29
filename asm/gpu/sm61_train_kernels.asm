@@ -266,6 +266,27 @@ kernel gemm_w8_bwd_sm61,8,80,9216
 ; Args: A, B, C, M, N, K, alpha_f32_bits, beta_f32_bits.
 ; Shared memory: sA[16][17] (0..1087) + sB[16][17] (1088..2175) = 2176 bytes.
 
+; Issue four independent A/B pairs before consuming either scoreboard.
+; R24..31 are dead after the shared stores. Retain the scalar K order,
+; including the zero-filled tail, and the original 32-register allocation.
+%macro fp32_tile_dot 0
+ %assign base_k 0
+ %rep 4
+  %assign j 0
+  %rep 4
+   emit 0xef4c000000000000|ab(24+j,17,(base_k+j)*4),ctrl(2,1,1,7,0,0)
+   emit 0xef4c000000000000|ab(28+j,18,(base_k+j)*68),ctrl(2,1,2,7,0,0)
+   %assign j j+1
+  %endrep
+  %assign j 0
+  %rep 4
+   emit 0x5980000000000000|abc(19,24+j,28+j,19),ctrl(6,1,7,7,6*(j=0),0)
+   %assign j j+1
+  %endrep
+  %assign base_k base_k+4
+ %endrep
+%endmacro
+
 ; NT: C[M,N] = beta * C[M,N] + alpha * (A[M,K] @ B[N,K]^T)
 kernel gemm_fp32_nt_sm61,8,32,2176
  sr(0,TID_X)
@@ -313,13 +334,7 @@ kernel gemm_fp32_nt_sm61,8,32,2176
  sts(26,15,4,0)
  sts(27,16,4,0)
  sync_cta
- %assign kk 0
- %rep 16
- lds(26,17,4,kk*4)
- lds(27,18,4,kk*68)
- ffma(19,26,27,19)
- %assign kk kk+1
- %endrep
+ fp32_tile_dot
  addi(20,20,16)
  iset(0,20,6,1)
  branch gnt_loop,0
@@ -387,13 +402,7 @@ kernel gemm_fp32_nn_sm61,8,32,2176
  sts(26,15,4,0)
  sts(27,16,4,0)
  sync_cta
- %assign kk 0
- %rep 16
- lds(26,17,4,kk*4)
- lds(27,18,4,kk*68)
- ffma(19,26,27,19)
- %assign kk kk+1
- %endrep
+ fp32_tile_dot
  addi(20,20,16)
  iset(0,20,6,1)
  branch gnn_loop,0
@@ -461,13 +470,7 @@ kernel gemm_fp32_tn_sm61,8,32,2176
  sts(26,15,4,0)
  sts(27,16,4,0)
  sync_cta
- %assign kk 0
- %rep 16
- lds(26,17,4,kk*4)
- lds(27,18,4,kk*68)
- ffma(19,26,27,19)
- %assign kk kk+1
- %endrep
+ fp32_tile_dot
  addi(20,20,16)
  iset(0,20,6,1)
  branch gtn_loop,0

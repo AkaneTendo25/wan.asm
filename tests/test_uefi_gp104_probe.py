@@ -444,7 +444,7 @@ def test_remote_stage_configuration(monkeypatch):
     scripts, copies = [], []
     monkeypatch.setattr(probe, "remote", lambda args, script: scripts.append(script))
     monkeypatch.setattr(probe, "transfer", lambda args, src, dst: copies.append(dst))
-    monkeypatch.setattr(probe.shutil, "which", lambda name, **kwargs: name)
+    monkeypatch.setattr("shutil.which", lambda name, **kwargs: name)
     monkeypatch.setenv("WAN_REMOTE_HOST", "test.invalid")
     monkeypatch.setenv("WAN_SSH_KEY", "test-key")
     monkeypatch.setenv("WAN_USB_DRIVE", "X")
@@ -512,13 +512,19 @@ Firmware BARs restored
                  .replace("[gp104] Cold reset",
                           "LORA_OUT_BYTES=43831234 LORA_CRC32_DISK=DEADBEEF\nLORA_OUT.ST_OK\n[gp104] Cold reset"))
     validate(train_log, "train")
+    validate(train_log.replace("11880", "11880 TEMP_C=80"), "train")
     for bad in (
+        train_log + "\nLIVE_CAP.BIN_WRITE_ERROR",
+        train_log + "\nLIVE_AUD.PCM_WRITE_ERROR",
+        train_log.replace("11750", "11750 TEMP_C=81"),
+        train_log.replace("11750", "11750 TEMP_C=INVALID"),
         train_log.replace("LORA_CRC32_DISK=DEADBEEF", "LORA_CRC32_DISK=CAFEBABE"),
         train_log.replace("TRAIN_STEP=2", "TRAIN_STEP=3"),
         train_log.replace("TRAIN_TOTAL_MS=24000", "TRAIN_TOTAL_MS=1"),
         train_log.replace("TRAIN_STEP_MS=11880", "TRAIN_STEP_MS=0"),
         train_log.replace("LORA_OUT.ST_OK", ""),
         train_log.replace("TRAIN_OK", "TRAIN_NONFINITE"),
+        train_log.replace("TRAIN_START", "TRAIN_START\nLOSS_HEX=7FC00000\nGNORM_HEX=7F800000\nTRAIN_NONFINITE"),
     ):
         with pytest.raises(SystemExit):
             validate(bad, "train")
@@ -943,6 +949,10 @@ _start:
     mov [out_summary+19*8],rax
     mov rax,[gt_va_scalar]
     mov [out_summary+20*8],rax
+    mov eax,[gt_loss_blocks]
+    mov [out_summary+32*8],rax
+    mov rax,[gt_va_partials]
+    mov [out_summary+33*8],rax
 
     ; 4) Verify small seq < 512 (seq=390) still gives d_k / d_v >= 512*1536*4 bytes
     mov dword [seq],390
@@ -1065,6 +1075,8 @@ write_all:
     assert va_v - va_m >= n_params * 4
     assert va_ckpt - va_v >= n_params * 4
     assert u64(20) + 256 == arena_end
+    assert u64(32) == 390
+    assert u64(20) - u64(33) == (390 * 4 + 255) & ~255
 
     # 4) Small seq < 512 still allocates >= 512*1536*4 bytes for d_k and d_v
     small_dk, small_dv, small_ck_raw = u64(21), u64(22), u64(23)
@@ -1127,6 +1139,279 @@ write_all:
     assert "OK" in res.stdout and "900" in res.stdout
 
 
+@pytest.mark.parametrize("bad_ckpt", [1, 23])
+def test_gp104_b0_replay(tmp_path, bad_ckpt):
+    """Run the actual failure path with simulated launches and injected CE data."""
+    train = (ROOT / "asm/uefi/gp104_train.inc").read_text(encoding="utf-8")
+    prepare = train[train.index("gt_prepare_weight:"):train.index("gt_zero_vram:")]
+    forward = train[train.index("gt_verify_layer_weights:"):train.index("gt_block_backward:")]
+    failure = train[train.index(".patch_embed:"):train.index("gp_save_lora:")]
+    src = tmp_path / "replay.asm"
+    obj = relative(tmp_path / "replay.o")
+    exe = relative(tmp_path / "replay")
+    src.write_text(r"""
+bits 64
+default rel
+global _start
+%define GP104_LAYOUT_ONLY
+%include "uefi/gp104_train.inc"
+GP_CHUNK equ 0x400000
+FIRST_ID equ 1000+64*(BAD_CKPT-1)
+WAN_BYTES equ GT_WBIN_TABLE+GP_CHUNK+64
+section .bss
+wbin_ptr: resq 1
+wbin: resb WAN_BYTES
+exported: resb GP_CHUNK
+restores: resd 1
+seq: resd 1
+latent_count: resd 1
+d_weights: resd 3000
+d_scratch: resq 1
+scratch: resb 1560*GT_DIM*2
+saved_rsp: resq 1
+target: resq 1
+section .text
+%macro say 1
+    section .rodata
+%%msg: db %1
+%%len equ $-%%msg
+    section .text
+    lea rsi,[%%msg]
+    mov edx,%%len
+    call write
+%endmacro
+%define line say
+%macro gp_launch64 4-*
+    %ifidni %1,f16_to_f32
+        mov rax,[gt_va_ckpt]
+        add rax,(BAD_CKPT-1)*1560*GT_DIM*2
+        cmp %5,rax
+        jne fail
+        cmp dword [gt_arg_layer],BAD_CKPT-1
+        jne fail
+        inc dword [restores]
+    %endif
+%endmacro
+%macro gp_launch_3d64 7-*
+%endmacro
+""" + prepare + forward + r"""
+gp104_train_run:
+.dump_stats:
+    ret
+""" + failure + r"""
+decimal:
+hex2:
+hex4:
+hex8:
+    push rax
+    mov rsi,rsp
+    mov edx,4
+    call write
+    pop rax
+newline:
+    ret
+write:
+    mov edi,1
+    mov eax,1
+    syscall
+    ret
+gp104_therm_guard:
+    clc
+    ret
+gp104_ce_d2h:
+    push rdi
+    push rcx
+    xor eax,eax
+    shr ecx,2
+    rep stosd
+    pop rcx
+    pop rdi
+    cmp rdi,[gt_out_ptr]
+    je .weight
+    cmp byte [gt_b0_trace],0
+    jne .replay
+    cmp ebx,BAD_CKPT
+    jne .done
+    mov word [rdi],0x7c00
+    ret
+.replay:
+    cmp rsi,[target]
+    jne .done
+    cmp rsi,[gt_va_proj]
+    jne .other
+    mov dword [rdi+9118*4],0x7fffffff
+    ret
+.other:
+    cmp rsi,[gt_va_d_normed]
+    je .half
+    cmp rsi,[gt_va_c_o]
+    jne .inf
+    mov dword [rdi+rcx-4],0x7fffffff
+    ret
+.inf:
+    mov dword [rdi+rcx-4],0xff800000
+    ret
+.half:
+    mov word [rdi+rcx-2],0xfc00
+.done:
+    ret
+.weight:
+    cmp rsi,GT_WEIGHTS_BASE+0x10000000+11*65536
+    jne .layer
+    cmp ecx,9216*4
+    jne fail
+%if BAD_CKPT = 1
+    mov byte [rdi+9118*4],0xaa
+%endif
+    ret
+.layer:
+    cmp rsi,GT_WEIGHTS_BASE+0x800000
+    jne .scales
+    cmp ecx,GP_CHUNK
+    jne fail
+    mov byte [rdi+262144],0x42
+    ret
+.scales:
+    cmp rsi,GT_WEIGHTS_BASE+0x800000+GP_CHUNK
+    jne .done
+    cmp ecx,64
+    jne fail
+    mov byte [rdi+7],0x5a
+%if BAD_CKPT = 23
+    mov byte [rdi+7],0x99
+%endif
+    ret
+gp104_abort_run:
+    mov rsp,[saved_rsp]
+    mov byte [gt_b0_trace],0
+    ret
+run:
+    mov [target],rax
+    mov [saved_rsp],rsp
+    jmp gp104_train_run.nonfinite
+fail:
+    mov edi,1
+    mov eax,60
+    syscall
+_start:
+    lea rax,[exported]
+    mov [gt_out_ptr],rax
+    lea rbx,[wbin]
+    mov [wbin_ptr],rbx
+    mov byte [rbx+GT_WBIN_TABLE+4],0x42
+    mov byte [rbx+GT_WBIN_TABLE+GP_CHUNK+7],0x5a
+    add rbx,128
+    lea rdi,[d_weights+FIRST_ID*4]
+    mov eax,FIRST_ID
+    mov edx,GT_WEIGHTS_BASE
+.descriptors:
+    mov [rdi],edx
+    mov [rbx],eax
+    mov dword [rbx+8],GT_WBIN_TABLE
+    mov dword [rbx+16],4
+    add rdi,4
+    add edx,0x800000
+    add rbx,64
+    inc eax
+    cmp eax,FIRST_ID+27
+    jb .descriptors
+    ; Put IDs 12..14 at the far end of the descriptor table.
+    lea rsi,[wbin+GT_WBIN_TABLE]
+.fill:
+    mov dword [rbx],2999
+    add rbx,64
+    cmp rbx,rsi
+    jb .fill
+    lea rbx,[wbin+128+27*64]
+    lea rdi,[d_weights]
+    xor eax,eax
+.globals:
+    cmp eax,12
+    jne .global
+    lea rbx,[wbin+GT_WBIN_TABLE-3*64]
+.global:
+    mov [rbx],eax
+    mov dword [rbx+8],GT_WBIN_TABLE+64
+    mov dword [rbx+16],4
+    cmp eax,11
+    jne .address
+    mov dword [rbx+16],9216*4
+.address:
+    imul edx,eax,65536
+    add edx,GT_WEIGHTS_BASE+0x10000000
+    mov [rdi+rax*4],edx
+    add rbx,64
+    inc eax
+    cmp eax,15
+    jb .globals
+    ; One INT8 panel, row 1 starts at byte 262144. Scales are in chunk 2.
+    lea rbx,[wbin+128+64]
+    mov dword [rbx+4],3
+    mov dword [rbx+16],GP_CHUNK+64
+    mov dword [rbx+24],2
+    mov dword [rbx+28],16
+    mov dword [rbx+32],262144
+    lea rax,[scratch]
+    mov [d_scratch],rax
+    mov dword [seq],1560
+    mov dword [latent_count],1560*64
+    mov dword [gt_rank],16
+    mov eax,0x79926900
+    call gt_init_arena
+    mov rax,[gt_va_proj]
+    call run
+    mov rax,[gt_va_low]
+    call run
+    mov rax,[gt_va_c_o]
+    call run
+    mov rax,[gt_va_ffn_pre]
+    add rax,13*GP_CHUNK
+    call run
+    mov rax,[gt_va_d_normed]
+    call run
+    xor eax,eax
+    call run
+    cmp dword [restores],6
+    jne fail
+    xor edi,edi
+    mov eax,60
+    syscall
+""")
+    local_tool("nasm", "-f", "elf64", "-Iasm/", "-Werror", f"-DBAD_CKPT={bad_ckpt}",
+               relative(src), "-o", obj)
+    local_tool("ld", "-o", exe, obj)
+    layer = bad_ckpt - 1
+    if layer == 0:
+        prefix = (b"GLOBAL_WEIGHT_MISMATCH TENSOR=" + struct.pack("<I", 11)
+                  + b" OFFSET=" + struct.pack("<I", 9118 * 4)
+                  + b" VRAM_HEX=" + struct.pack("<I", 0xaa) + b" RAM_HEX=" + bytes(4))
+    else:
+        prefix = b"GLOBAL_WEIGHT_MATCH"
+    prefix += (b"TRAIN_BAD_CKPT=" + struct.pack("<I", bad_ckpt) + b"TRAIN_BAD_INDEX=" + bytes(4)
+              + b"TRAIN_BAD_HALF=" + struct.pack("<I", 0x7c00) + b"BAD_LAYER=" + struct.pack("<I", layer))
+    if layer == 22:
+        prefix += (b"WEIGHT_MISMATCH WEIGHT_CORRUPT_LAYER=" + struct.pack("<I", layer)
+                   + b" TENSOR=" + struct.pack("<I", 1001 + 64 * layer)
+                   + b" OFFSET=" + struct.pack("<I", 0x400007)
+                   + b" VRAM_HEX=" + struct.pack("<I", 0x99) + b" RAM_HEX=" + struct.pack("<I", 0x5a))
+    else:
+        prefix += b"WEIGHT_MATCH"
+    results = local_tool(exe).split(prefix + b"B0_STAGE=")
+    assert results[0] == b""
+    for result, (stage, module, count, bits) in zip(results[1:], [
+        (b"proj", None, 9119, 0x7fffffff),
+        (b"gemm_fp32_nt_A", 0, 1560 * 16, 0xff800000),
+        (b"cross_attn", None, 0x100000, 0x7fffffff),
+        (b"gemm_w8a32_fwd", 8, 1560 * 8960, 0xff800000),
+        (b"f32_to_f16", None, 1560 * 1536, 0xfc00),
+    ]):
+        if module is not None:
+            stage += b"B0_MODULE=" + struct.pack("<I", module)
+        assert result == (stage + b"B0_INDEX=" + struct.pack("<I", count - 1) +
+                          b"B0_HEX=" + struct.pack("<I", bits) + b"TRAIN_NONFINITE")
+    assert len(results) == 7 and results[-1] == b"REPLAY_FINITETRAIN_NONFINITE"
+
+
 def test_gp104_train_uefi_pic_invariants():
     """Guard against flat-PE32+ PIC hazards in gp104_train.inc (no base relocs)."""
     import re
@@ -1155,3 +1440,240 @@ def test_gp104_train_uefi_pic_invariants():
                     bad_pic.append(f"L{lineno}: {code}")
     assert not bad_pic, f"Non-RIP-relative [symbol+reg] in PE32+ code: {bad_pic}"
     assert not bad_show, f"show macro clobbers al before printing eax: {bad_show}"
+
+
+def test_gp104_sync_dispatch(tmp_path):
+    """Check fixed PB, QMD and CE data before every release across FIFO wraps."""
+    compute = (ROOT / "asm/uefi/gp104_compute.inc").read_text(encoding="utf-8")
+    for mode in ("dit", "train", "vae"):
+        compute = compute.replace(f'%include "uefi/gp104_{mode}.inc"', "")
+    src = tmp_path / "pipeline.asm"
+    obj = relative(tmp_path / "pipeline.o")
+    exe = relative(tmp_path / "pipeline")
+    src.write_text("""
+bits 64
+default rel
+global _start
+%define GP104_VA64_PROBE
+%define INC4(m,n) (0x20008000 | ((n)<<16) | ((m)>>2))
+%macro say 1
+%endmacro
+%macro line 1
+%endmacro
+%macro show 2
+%endmacro
+SRC equ 0x200000
+DST equ 0x1200000
+VA_SRC equ 0x1000000
+VA_DST equ 0x2000000
+VA_VRAM equ 0x3000000
+VA_USER equ 0x200000
+VA_PB equ 0x202000
+VA_SEM equ 0x203000
+USERD equ 0x49000
+FIFO equ 0x4a000
+PB equ 0x4b000
+SEM equ 0x4c000
+section .bss
+mem: resb 0x2200000
+bar: resb 0x500000
+input: resb 0x800004
+gp_va_limit: resq 1
+pbdma: resd 1
+callbacks: resd 1
+wrong_ack: resb 1
+%include "uefi/gp104_clk.inc"
+%define GP104_UNIFIED
+%define GP104_VEC_ONLY
+""" + compute + """
+section .text
+decimal:
+newline:
+hex16:
+gr_idle:
+    ret
+dispatch_vec.failed:
+fail:
+    mov edi,1
+    jmp done
+release:
+    mov eax,[callbacks]
+    lea edx,[rax+511]
+    and edx,511
+    lea rsi,[r14+FIFO+rdx*8]
+    and eax,511
+    cmp [r12+VA_USER+0x8c],eax
+    jne fail
+    cmp [gp_put],eax
+    jne fail
+    cmp dword [rsi],VA_PB
+    jne fail
+    cmp byte [wrong_ack],1
+    je .retry
+    cmp dword [r14+SEM+64],0
+    jne fail
+    cmp byte [wrong_ack],0
+    jne .inspect
+    mov dword [r14+SEM+64],1    ; a nonzero value is insufficient
+    inc byte [wrong_ack]
+    ret
+.retry:
+    cmp dword [r14+SEM+64],1
+    jne fail
+    inc byte [wrong_ack]
+.inspect:
+    mov eax,[callbacks]
+    lea rdi,[r14+PB]
+    cmp eax,1120
+    jb .gr
+    cmp dword [rsi+4],16<<10
+    jne fail
+    cmp dword [rdi+32],0
+    jne fail
+    cmp dword [rdi+36],QMD_SEM
+    jne fail
+    cmp dword [rdi+40],0xc1c0beef
+    jne fail
+    cmp dword [rdi+60],0x18e
+    jne fail
+    cmp eax,1122
+    jae .read
+    cmp dword [rdi+12],0
+    jne fail
+    cmp dword [rdi+16],VA_SRC+0x800000
+    jne fail
+    cmp eax,1120
+    jne .tail
+    cmp dword [rdi+20],1
+    jne fail
+    cmp dword [rdi+24],0xffff0000
+    jne fail
+    cmp dword [rdi+48],0x800000
+    jne fail
+    cmp dword [r14+SRC+0xfffffc],123
+    jne fail
+    jmp .ack
+.tail:
+    cmp dword [rdi+20],2
+    jne fail
+    cmp dword [rdi+24],0x7f0000
+    jne fail
+    cmp dword [rdi+48],4
+    jne fail
+    cmp dword [r14+SRC+0x800000],456
+    jne fail
+    jmp .ack
+.read:
+    cmp dword [rdi+16],VA_VRAM
+    jne fail
+    cmp dword [rdi+48],4
+    jne fail
+    cmp eax,1123
+    je .d2d
+    cmp dword [rdi+24],VA_DST
+    jne fail
+    mov dword [r14+DST],42
+    jmp .ack
+.d2d:
+    cmp dword [rdi+24],VA_VRAM+16
+    jne fail
+    jmp .ack
+.gr:
+    cmp dword [rsi+4],4<<10
+    jne fail
+    cmp dword [rdi],0x200120ad
+    jne fail
+    cmp dword [rdi+4],VA_QMD>>8
+    jne fail
+    cmp dword [rdi+8],0x200120af
+    jne fail
+    cmp dword [rdi+12],3
+    jne fail
+    lea rdi,[r14+SRC+VA_QMD-VA_SRC]
+    cmp [rdi+256+0x140],rax
+    jne fail
+    cmp dword [rdi+20],0xe0000000
+    jne fail
+    cmp dword [rdi+44],0x14000
+    jne fail
+    cmp dword [rdi+92],QMD_SEM
+    jne fail
+    cmp dword [rdi+100],0xc1c0beef
+    jne fail
+    cmp dword [rdi+128],VA_CB
+    jne fail
+    cmp dword [rdi+132],0x01000000
+    jne fail
+.ack:
+    inc dword [callbacks]
+    mov dword [r14+SEM+64],0xc1c0beef
+    xor r8,r8
+    xor r9,r9
+    xor r10,r10
+    xor r11,r11
+    xor rdi,rdi
+    xor rcx,rcx
+    ret
+_start:
+    lea r14,[mem]
+    lea r15,[bar]
+    mov r12,r15
+    mov [dispatch_rsp],rsp
+    mov dword [r15+0x20400],80
+    mov dword [r15+0xe114],540
+    call gp104_therm_guard
+    jc fail
+    cmp dword [gp_pwm_pmgr],540
+    jne fail
+    inc dword [r15+0x20400]
+    call gp104_therm_guard
+    jnc fail
+    cmp byte [gp_therm_tripped],1
+    jne fail
+    mov dword [r15+0x20400],0xbadf5040
+    call gp104_therm_guard
+    jnc fail
+    lea rax,[release]
+    mov [gp_idle_hook],rax
+    lea rsi,[vec_qmd]
+    lea rdi,[qmd]
+    mov ecx,768/4
+    rep movsd
+    mov dword [gp_put],511
+    xor ebx,ebx
+.submit:
+    gp_launch64 vec_add,16,1,256,rbx,2,3,4096
+    inc ebx
+    cmp [callbacks],ebx
+    jne fail
+    cmp ebx,1120
+    jb .submit
+    mov dword [input+0x7ffffc],123
+    mov dword [input+0x800000],456
+    lea rsi,[input]
+    mov rdi,0x1ffff0000
+    mov ecx,0x800004
+    call gp104_ce_h2d
+    cmp dword [callbacks],1122
+    jne fail
+    mov esi,VA_VRAM
+    lea rdi,[input]
+    mov ecx,4
+    call gp104_ce_d2h
+    cmp dword [input],42
+    jne fail
+    mov esi,VA_VRAM
+    mov edi,VA_VRAM+16
+    mov ecx,4
+    call gp104_ce_d2d
+    call gp104_sync
+    cmp dword [callbacks],1124
+    jne fail
+    xor edi,edi
+done:
+    mov eax,60
+    syscall
+""")
+    local_tool("nasm", "-f", "elf64", "-Iasm/", "-Werror", relative(src), "-o", obj)
+    local_tool("ld", "-o", exe, obj)
+    local_tool(exe)

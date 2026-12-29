@@ -19,7 +19,7 @@ D_MOD equ D_PROJ+6*D_ROW
 D_TEXT equ D_MOD+6*D_ROW
 D_CTX equ D_TEXT+512*4096*4
 D_KV equ D_CTX+512*D_ROW
-D_X equ D_KV+60*512*D_ROW
+D_X equ D_KV+2*30*512*D_ROW
 D_N equ D_X+D_MAX*D_ROW
 D_Q equ D_N+D_MAX*D_ROW
 D_K equ D_Q+D_MAX*D_ROW
@@ -49,6 +49,8 @@ d_euler:
     dd __float32__(0.9375),__float32__(0.8333333134651184),__float32__(0.1666666865348816)
     dd __float32__(0.8333333134651184),__float32__(0.625),__float32__(0.375)
     dd __float32__(0.625),0,__float32__(1.0)
+d_custom_times: times 4 dd 0
+d_custom_euler: times 12 dd 0
 section .rodata
 d_poly:
     dq 1.00000000000000000e+0,1.00000000000000000e+0,5.00000000000000000e-1,1.66666666666666657e-1,4.16666666666666644e-2,8.33333333333333322e-3,1.38888888888888894e-3,1.98412698412698413e-4,2.48015873015873016e-5,2.75573192239858925e-6,2.75573192239858883e-7,2.50521083854417202e-8,2.08767569878681002e-9,1.60590438368216133e-10
@@ -101,6 +103,49 @@ d_freq128:
     dq 1.77827941003892270e-4,1.65481709994318149e-4,1.53992652605949192e-4,1.43301257023696274e-4
     dq 1.33352143216332395e-4,1.24093776075171960e-4,1.15478198468945822e-4,1.07460782832131751e-4
 section .text
+; EAX=F, EDX=H, ECX=W in latent cells. Publish only validated geometry.
+d_set_geometry:
+    test eax,eax
+    jz .bad
+    test edx,edx
+    jz .bad
+    test ecx,ecx
+    jz .bad
+    mov r8d,edx
+    or r8d,ecx
+    test r8b,1
+    jnz .bad
+    mov r8d,edx
+    mov r9d,ecx
+    imul r8,r9
+    cmp r8,D_MAX*4
+    ja .bad
+    mov r9d,eax
+    imul r8,r9
+    cmp r8,D_MAX*4
+    ja .bad
+    mov [gt_f_lat],eax
+    mov [gt_h_lat],edx
+    mov [gt_w_lat],ecx
+    mov [pixels_w],ecx
+    shr edx,1
+    shr ecx,1
+    mov [grid_h],edx
+    mov [grid_w],ecx
+    mov [volume],r8d
+    imul eax,r8d,16
+    mov [latent_count],eax
+    shr r8d,2
+    mov [seq],r8d
+    add r8d,63
+    shr r8d,6
+    mov [d_rows],r8d
+    clc
+    ret
+.bad:
+    stc
+    ret
+
 ; The pinned tensor directory defines the sizes, IDs and panel layouts.
 ; Expand FP16 directly into KxN, transpose FP32, de-interleave INT8
 ; into NxK with the original scale vector immediately following it.
@@ -191,6 +236,7 @@ d_upload_weights:
     sub rax,[wbin_ptr]
     cmp eax,52928
     jb .tensor
+    call gp104_sync
     ret
 
 d_tables:
@@ -219,6 +265,10 @@ d_tables:
     mov ecx,D_MAX*4
     call gp104_ce_h2d
     lea rbx,[d_times]
+    cmp byte [auto_mode],0
+    jne .times_ready
+    lea rbx,[d_custom_times]
+.times_ready:
     mov rdi,[d_scratch]
     mov edx,4
 .time:
@@ -313,7 +363,12 @@ d_tables:
     mov edi,D_GATHER
     mov rsi,[d_scratch]
     add rsi,D_MAX*1024
-    mov ecx,D_MAX*512
+    imul ecx,ebx,256
+    call gp104_ce_h2d
+    mov edi,D_SCATTER
+    mov rsi,[d_scratch]
+    add rsi,D_MAX*(1024+256)
+    imul ecx,ebx,256
     jmp gp104_ce_h2d
 
 ; Kernel metadata comes from the same declarations as the CUDA cubin.
@@ -392,15 +447,13 @@ d_elapsed:
 
 gp104_dit_run:
     mov [dispatch_rsp],rsp
+    call gp104_therm_guard
+    jc gp104_abort_run
     lea rsi,[vec_qmd]
     lea rdi,[qmd]
     mov ecx,768/4
     rep movsd
     mov dword [d_step],0
-    mov eax,[seq]
-    add eax,63
-    shr eax,6
-    mov [d_rows],eax
     call d_upload_weights
     line 'DIT_WEIGHTS_OK'
     call d_tables
@@ -427,10 +480,13 @@ gp104_dit_run:
     add r13,64*4
     cmp ebp,D_X
     jb .cache
+    call gp104_sync
     say 'DIT_CONTEXT_MS='
     call d_elapsed
     mov dword [d_time_ptr],D_TIME
 .step:
+    call gp104_therm_guard
+    jc gp104_abort_run
     lea r13,[d_weights]
     dit_launch patchify,[seq],1,64,D_LAT,D_PATCH,D_GATHER,0
     fp_linear D_PATCH,D_X,0,[seq],1536,64
@@ -472,6 +528,7 @@ gp104_dit_run:
     inc ebx
     cmp ebx,1
     jne .next
+    call gp104_sync
     say 'DIT_LAYER1_MS='
     call d_elapsed
 %ifdef GP104_CALIBRATE
@@ -502,6 +559,10 @@ gp104_dit_run:
 .last:
     imul eax,[d_step],12
     lea rbx,[d_euler]
+    cmp byte [auto_mode],0
+    jne .euler_ready
+    lea rbx,[d_custom_euler]
+.euler_ready:
     add rbx,rax
     ; Keep x0 for the live preview, and re-noise only the device state.
     cmp byte [auto_mode],0
@@ -518,6 +579,8 @@ gp104_dit_run:
     mov ecx,[latent_count]
     shl ecx,2
     call gp104_ce_d2h
+    call gp104_therm_guard
+    jc gp104_abort_run
     say 'DIT_STEP_MS='
     call d_elapsed
     cmp byte [auto_mode],0
@@ -534,6 +597,7 @@ gp104_dit_run:
     inc dword [d_step]
     cmp dword [d_step],4
     jb .step
+    call gp104_sync
     call gr_idle
     jc gp_dispatch_error
     say 'DIT_TOTAL_MS='

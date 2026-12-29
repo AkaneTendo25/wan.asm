@@ -11,33 +11,23 @@ directly from the same WBIN weights.
 from __future__ import annotations
 
 import argparse
-import base64
 import ctypes as c
 import math
 import os
 from pathlib import Path
-import re
 import struct
-import subprocess
 import time
 
 import numpy as np
 
 
 def run_remote(parser, args):
-    for name in ("remote_host", "ssh_key", "remote_dir", "remote_python"):
-        if not getattr(args, name):
-            parser.error(f"provide --{name.replace('_', '-')} or WAN_{name.upper()}")
-    host = args.remote_host
-    if host.startswith("-") or any(ch.isspace() for ch in host):
-        parser.error("invalid remote host")
-    directory = args.remote_dir.replace("\\", "/").rstrip("/")
-    if not re.fullmatch(r"[A-Za-z]:/[\w ./-]+", directory):
-        parser.error("expected an absolute Windows --remote-dir")
-    ssh_exe = args.ssh_bin or "ssh"
-    scp_exe = str(Path(args.ssh_bin).with_name("scp.exe" if args.ssh_bin.lower().endswith(".exe") else "scp")) if args.ssh_bin else "scp"
-    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", args.ssh_key]
-    subprocess.run([scp_exe, *opts, __file__, str(args.cubin), f"{host}:{directory}/"], check=True)
+    if __package__:
+        from .remote_ssh import run_cuda
+    else:
+        from remote_ssh import run_cuda
+
+    files = [__file__, str(args.cubin)]
 
     cmd = [args.remote_python, Path(__file__).name, "--cubin", args.cubin.name]
     if args.verify_kernels:
@@ -58,19 +48,7 @@ def run_remote(parser, args):
         cmd += ["--save-png-dir", args.save_png_dir]
     if args.skip_ref:
         cmd.append("--skip-ref")
-
-    quoted = " ".join("'" + part.replace("'", "''") + "'" for part in cmd)
-    script = (
-        f"$ErrorActionPreference='Stop'\n"
-        f"Set-Location -LiteralPath '{directory}'\n"
-        f"& {quoted}\n"
-        f"exit $LASTEXITCODE"
-    )
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    subprocess.run(
-        [ssh_exe, *opts, host, "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded],
-        check=True,
-    )
+    run_cuda(parser, args, files, cmd)
 
 
 class CudaDriver:
@@ -933,6 +911,7 @@ def main():
     parser.add_argument("--cubin", type=Path, default=Path("build/sm61_kernels.cubin"))
     parser.add_argument("--remote-host", default=os.getenv("WAN_REMOTE_HOST"))
     parser.add_argument("--ssh-key", default=os.getenv("WAN_SSH_KEY"))
+    parser.add_argument("--ssh-timeout", type=int, default=600, help="remote CUDA command timeout in seconds")
     parser.add_argument("--ssh-bin", default=os.getenv("WAN_SSH_BIN"))
     parser.add_argument("--remote-dir", default=os.getenv("WAN_REMOTE_DIR"))
     parser.add_argument("--remote-python", default=os.getenv("WAN_REMOTE_PYTHON", "python"))

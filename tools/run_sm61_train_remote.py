@@ -10,16 +10,15 @@ a ComfyUI-compatible 900-key .safetensors LoRA verified by verify_lora_comfy.py.
 from __future__ import annotations
 
 import argparse
-import base64
 import ctypes as c
 import json
 import math
 import os
 from pathlib import Path
-import re
 import struct
 import subprocess
 import time
+import zlib
 
 import numpy as np
 
@@ -44,27 +43,23 @@ def fbits(v: float) -> int:
 
 
 def run_remote(parser, args):
-    for name in ("remote_host", "ssh_key", "remote_dir", "remote_python"):
-        if not getattr(args, name):
-            parser.error(f"provide --{name.replace('_', '-')} or WAN_{name.upper()}")
-    host = args.remote_host
-    if host.startswith("-") or any(ch.isspace() for ch in host):
-        parser.error("invalid remote host")
-    directory = args.remote_dir.replace("\\", "/").rstrip("/")
-    if not re.fullmatch(r"[A-Za-z]:/[\w ./-]+", directory):
-        parser.error("expected an absolute Windows --remote-dir")
-    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", args.ssh_key]
+    if __package__:
+        from .remote_ssh import run_cuda
+    else:
+        from remote_ssh import run_cuda
+
     verify_script = Path(__file__).with_name("verify_lora_comfy.py")
     files = [__file__, str(args.cubin)]
     if verify_script.is_file():
         files.append(str(verify_script))
-    subprocess.run(["scp", *opts, *files, f"{host}:{directory}/"], check=True)
 
     cmd = [args.remote_python, Path(__file__).name, "--cubin", args.cubin.name]
     if args.wbin_name:
         cmd += ["--wbin-name", args.wbin_name]
     if args.data_name:
         cmd += ["--data-name", args.data_name]
+    if args.bench_gemm:
+        cmd += ["--bench-gemm", str(args.bench_gemm)]
     if args.verify_kernels:
         cmd.append("--verify-kernels")
     if args.verify_block0:
@@ -93,17 +88,17 @@ def run_remote(parser, args):
         cmd += ["--seed", str(args.seed)]
     if args.uefi_rng:
         cmd.append("--uefi-rng")
-
-    quoted = " ".join("'" + p.replace("'", "''") + "'" for p in cmd)
-    script = (
-        f"$ErrorActionPreference='Stop'\nSet-Location -LiteralPath '{directory}'\n"
-        f"& {quoted}\nexit $LASTEXITCODE"
-    )
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    subprocess.run(
-        ["ssh", *opts, host, "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded],
-        check=True,
-    )
+    if args.preview_every:
+        cmd += ["--preview-every", str(args.preview_every), "--preview-seed", str(args.preview_seed)]
+    if args.preview_out:
+        cmd += ["--preview-out", "PREVIEW.F32"]
+    run_cuda(parser, args, files, cmd)
+    if args.preview_out:
+        args.preview_out.parent.mkdir(parents=True, exist_ok=True)
+        directory = args.remote_dir.replace("\\", "/").rstrip("/")
+        subprocess.run([args.scp, "-S", args.ssh_bin, *args.options,
+                        f"{args.remote_host}:{directory}/PREVIEW.F32", str(args.preview_out)],
+                       check=True, timeout=60)
 
 
 class CudaDriver:
@@ -659,20 +654,13 @@ class Sm61Trainer:
         if need_dx:
             self.drv.launch("layernorm_adaln_bwd", (seq, 1, 1), (256, 1, 1), x_in_ptr, self.d_normed, self.mod + d * 4, self.d_x, self.d_x, 1, 1)
 
-    def train_step(self, x0_f16: np.ndarray, eps_f32: np.ndarray, t_val: float, do_update: bool = True):
-        d = self.d
-        seq = self.seq
+    def _velocity(self, time_value: float, checkpoint: bool):
+        d, seq = self.d, self.seq
         seq_d = seq * d
-        # Prepare x0, eps, x_t
-        self.drv.htod(self.x0_f16, x0_f16)
-        self._run1d("f16_to_f32", self.latent_count, self.x0_f16, self.x0, self.latent_count)
-        self.drv.htod(self.eps_buf, eps_f32)
-        self._run1d("flow_xt", self.latent_count, self.x0, self.eps_buf, self.xt, self.latent_count, fbits(t_val))
-
         # Patchify + patch_embed + time_embed
         self.drv.launch("patchify", (seq, 1, 1), (64, 1, 1), self.xt, self.patches, self.gather, 0)
         self._frozen_linear(self.patches, self.x, 0, seq)
-        self.drv.launch("time_embed", (1, 1, 1), (128, 1, 1), self.freq, self.t_tmp, fbits(t_val * 1000.0))
+        self.drv.launch("time_embed", (1, 1, 1), (128, 1, 1), self.freq, self.t_tmp, fbits(time_value))
         self._frozen_linear(self.t_tmp, self.q, 6, 1)
         self.drv.launch("silu_mul", (d // 256, 1, 1), (256, 1, 1), self.q, self.q, 0)
         self._frozen_linear(self.q, self.embed, 8, 1)
@@ -681,8 +669,9 @@ class Sm61Trainer:
 
         # Forward through all layers, saving FP16 block input checkpoints
         for layer in range(self.layers):
-            ckpt_ptr = self.ckpt + layer * seq_d * 2
-            self._run1d("f32_to_f16", seq_d, self.x, ckpt_ptr, seq_d)
+            if checkpoint:
+                ckpt_ptr = self.ckpt + layer * seq_d * 2
+                self._run1d("f32_to_f16", seq_d, self.x, ckpt_ptr, seq_d)
             self.block_forward(layer, self.x, self.x)
 
         # Head forward
@@ -691,6 +680,38 @@ class Sm61Trainer:
         self.drv.launch("rmsnorm_mod", (seq, 1, 1), (256, 1, 1), self.x, self.normed0, self.head_mod + d * 4, self.head_mod, 0, 1)
         self._frozen_linear(self.normed0, self.patches, 13, seq)
         self.drv.launch("patchify", (seq, 1, 1), (64, 1, 1), self.patches, self.vel, self.scatter, 1)
+
+    def preview_4step(self, seed: int) -> np.ndarray:
+        """Use resident adapters and the current context. Only overwrite step temporaries."""
+        rng = UefiXorshift64Star(seed)
+        self.drv.htod(self.xt, rng.normal(self.latent_count))
+        times = (1000.0, 937.5, 833.33331298828125, 625.0, 0.0)
+        for t, following in zip(times, times[1:]):
+            self._velocity(t, checkpoint=False)
+            if following:
+                self.drv.htod(self.d_vel, rng.normal(self.latent_count))
+            sigma_next = float(np.float32(following / 1000.0))
+            self.drv.launch("euler_step", (self.seq, 1, 1), (64, 1, 1),
+                            self.xt, self.vel, self.d_vel, self.xt,
+                            fbits(t / 1000.0), fbits(sigma_next), fbits(1.0 - sigma_next))
+        result = np.empty(self.latent_count, dtype="<f4")
+        self.drv.dtoh(result, self.xt)
+        if not np.isfinite(result).all():
+            raise FloatingPointError("PREVIEW_NONFINITE")
+        return result
+
+    def train_step(self, x0_f16: np.ndarray, eps_f32: np.ndarray, t_val: float, do_update: bool = True):
+        d = self.d
+        seq = self.seq
+        seq_d = seq * d
+        # Prepare x0, eps, x_t
+        self.drv.htod(self.x0_f16, x0_f16)
+        self._run1d("f16_to_f32", self.latent_count, self.x0_f16, self.x0, self.latent_count)
+        self.drv.htod(self.eps_buf, eps_f32)
+        t_f32 = float(np.float32(t_val))
+        self._run1d("flow_xt", self.latent_count, self.x0, self.eps_buf, self.xt, self.latent_count, fbits(t_f32))
+
+        self._velocity(float(np.float32(t_f32 * 1000.0)), checkpoint=True)
 
         # Flow matching loss + d_vel + head backward
         self._run1d("flow_loss_bwd", self.latent_count, self.x0, self.eps_buf, self.vel, self.d_vel, self.partials, self.latent_count)
@@ -1039,11 +1060,21 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
             f"  Allocated={drv.allocated / 2**20:.1f} MiB | Device used={(total - free) / 2**20:.1f} / {total / 2**20:.1f} MiB | Params={tr.n_params}",
             flush=True,
         )
-        if len(samples) == 1:
-            tr.encode_context(samples[0][1])
+        def preview(step):
+            start = time.perf_counter()
+            result = tr.preview_4step(args.preview_seed)
+            ms = round((time.perf_counter() - start) * 1000)
+            print(f"PREVIEW_STEP={step} PREVIEW_MS={ms} PREVIEW_CRC32={zlib.crc32(result):08X}", flush=True)
+            if args.preview_out:
+                args.preview_out.parent.mkdir(parents=True, exist_ok=True)
+                result.tofile(args.preview_out)
+
+        tr.encode_context(samples[0][1])
+        if args.preview_every:
+            preview(0)
         if args.uefi_rng:
             ur = UefiXorshift64Star(args.seed + 999)
-            val_eps = ur.normal(tr.latent_count)
+            val_eps = ur.normal(tr.latent_count) if args.fixed_t is not None else None
             rng = None
         else:
             rng = np.random.default_rng(args.seed + 999)
@@ -1055,13 +1086,16 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
         t_all = time.perf_counter()
         for step in range(1, args.steps + 1):
             x0_f16, txt_f16 = samples[(step - 1) % len(samples)]
-            if len(samples) > 1:
+            if len(samples) > 1 and step > 1:
                 tr.encode_context(txt_f16)
             if args.fixed_t is not None:
                 eps_step, t_step = val_eps, val_t
             elif args.uefi_rng:
-                z = float(ur.normal(1)[0])
-                t_step = args.shift / (args.shift + math.exp(-z))
+                # Keep the Box-Muller draw in double precision until t is rounded.
+                u, v = ur.uniform(2)
+                z = math.sqrt(-2.0 * math.log(u)) * math.cos(2.0 * math.pi * v)
+                shift = float(np.float32(args.shift))
+                t_step = float(np.float32(shift / (shift + math.exp(-z))))
                 eps_step = ur.normal(tr.latent_count)
             else:
                 z = float(rng.normal(0.0, 1.0))
@@ -1072,6 +1106,11 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
             dt = time.perf_counter() - t0
             losses.append(loss_v)
             print(f"  step {step:2d}/{args.steps}: t={t_step:.4f} loss={loss_v:.6f} gnorm={gnorm_v:.6f} ({dt:.2f}s)", flush=True)
+            if args.uefi_rng:
+                print(f"LOSS_HEX={fbits(loss_v):08X}\nGNORM_HEX={fbits(gnorm_v):08X}", flush=True)
+
+            if args.preview_every and step % args.preview_every == 0:
+                preview(step)
 
         total_s = time.perf_counter() - t_all
         print(f"  Total {args.steps} steps: {total_s:.2f}s ({total_s / args.steps:.2f}s/step)", flush=True)
@@ -1092,6 +1131,50 @@ def run_training(cubin: Path, wbin: Path, data: Path, args):
             if verify_script.is_file():
                 import sys as _sys
                 subprocess.run([_sys.executable, str(verify_script), str(out_path), "--rank", str(args.rank)], check=True)
+    finally:
+        drv.close()
+
+
+def gemm_cases(rows):
+    for width in (1536, 8960):
+        for op in ("nt", "nn"):
+            yield op, rows, 16, width
+            yield op, rows, width, 16
+        yield "tn", width, 16, rows
+        yield "tn", 16, width, rows
+
+
+def bench_gemm(cubin: Path, rows: int, seed: int):
+    """Check all six LoRA products, then time synchronized batches of launches."""
+    rng = np.random.default_rng(seed)
+    drv = CudaDriver(cubin)
+    try:
+        # Reuse allocations. Dyadic inputs keep every partial sum exactly
+        # representable for these shapes, independent of BLAS reduction order.
+        capacity = max(rows, 16) * 8960 * 4
+        da, db, dc = (drv.alloc(capacity) for _ in range(3))
+        for op, m, n, k in gemm_cases(rows):
+            a = rng.integers(-8, 9, (m, k), dtype=np.int16).astype(np.float32) / 16
+            b = rng.integers(-8, 9, (k, n), dtype=np.int16).astype(np.float32) / 16
+            drv.htod(da, a.T if op == "tn" else a)
+            drv.htod(db, b.T if op == "nt" else b)
+            ref = a @ b
+            out = np.full_like(ref, np.nan)
+            drv.htod(dc, out)
+            args = ("gemm_fp32_" + op, ((n+15)//16, (m+15)//16, 1),
+                    (256, 1, 1), da, db, dc, m, n, k, fbits(1.0), 0)
+            drv.launch(*args)
+            drv.dtoh(out, dc)
+            np.testing.assert_array_equal(out, ref)
+            times = []
+            for _ in range(5):
+                drv.sync()
+                start = time.perf_counter_ns()
+                for _ in range(10):
+                    drv.launch(*args)
+                drv.sync()
+                times.append((time.perf_counter_ns() - start) / 10000)
+            print(f"{op} M={m} N={n} K={k} max_abs=0 median_us={np.median(times):.2f}", flush=True)
     finally:
         drv.close()
 
@@ -1292,14 +1375,21 @@ def main():
     parser.add_argument("--cubin", type=Path, default=Path("sm61.cubin"))
     parser.add_argument("--remote-host", default=os.getenv("WAN_REMOTE_HOST"))
     parser.add_argument("--ssh-key", default=os.getenv("WAN_SSH_KEY"))
+    parser.add_argument("--ssh-timeout", type=int, default=600, help="remote CUDA command timeout in seconds")
+    parser.add_argument("--ssh-bin", default=os.getenv("WAN_SSH_BIN"))
     parser.add_argument("--remote-dir", default=os.getenv("WAN_REMOTE_DIR"))
     parser.add_argument("--remote-python", default=os.getenv("WAN_REMOTE_PYTHON"))
     parser.add_argument("--wbin-name", default=os.getenv("WAN_WBIN_NAME", "wan.wbin"))
     parser.add_argument("--data-name", default=os.getenv("WAN_DATA_NAME", "train_f1.dat"))
+    parser.add_argument("--bench-gemm", type=int, choices=(1, 15, 16, 17, 240, 512, 1560),
+                        help="verify and benchmark rank-16 LoRA GEMMs for this sequence length")
     parser.add_argument("--verify-kernels", action="store_true")
     parser.add_argument("--verify-block0", action="store_true")
     parser.add_argument("--verify-30layer", action="store_true")
     parser.add_argument("--steps", type=int, default=0)
+    parser.add_argument("--preview-every", type=int, default=0)
+    parser.add_argument("--preview-seed", type=int, default=123)
+    parser.add_argument("--preview-out", type=Path, help="Last preview as raw FP32 [16,F,H,W]")
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument("--alpha", type=float, default=16.0)
     parser.add_argument("--lr", type=float, default=2e-4)
@@ -1312,10 +1402,18 @@ def main():
     parser.add_argument("--uefi-rng", action="store_true")
     args = parser.parse_args()
 
+    if not (0 <= args.preview_seed <= 0xffffffff and 0 <= args.preview_every <= 0xffffffff):
+        parser.error("preview seed and interval must be unsigned 32-bit integers")
+    if args.preview_out and not args.preview_every:
+        parser.error("--preview-out requires --preview-every N")
+    if args.preview_every and args.steps <= 0:
+        parser.error("--preview-every requires --steps N")
     if args.remote:
         run_remote(parser, args)
         return
 
+    if args.bench_gemm:
+        bench_gemm(args.cubin, args.bench_gemm, args.seed)
     if args.verify_kernels:
         verify_kernels_standalone(args.cubin, args.seed)
     wbin = Path(args.wbin_name)
@@ -1326,8 +1424,8 @@ def main():
         verify_30layer_vs_pytorch(args.cubin, wbin, data, args.rank, args.alpha, args.lr, args.wd, args.clip, args.seed)
     if args.steps > 0:
         run_training(args.cubin, wbin, data, args)
-    if not (args.verify_kernels or args.verify_block0 or args.verify_30layer or args.steps > 0):
-        parser.error("specify at least one of --verify-kernels, --verify-block0, --verify-30layer, --steps N")
+    if not (args.bench_gemm or args.verify_kernels or args.verify_block0 or args.verify_30layer or args.steps > 0):
+        parser.error("specify at least one of --bench-gemm, --verify-kernels, --verify-block0, --verify-30layer, --steps N")
 
 
 if __name__ == "__main__":

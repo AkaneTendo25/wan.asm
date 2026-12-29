@@ -50,6 +50,10 @@ tae_frames:
  imul rax,r13
  imul r8,rax
  imul r9,rax
+ cmp dword [nh_down2],0
+ je .same_size
+ shl r8,2
+.same_size:
  mov r12,r8
  mov r13,r9
 .loop:

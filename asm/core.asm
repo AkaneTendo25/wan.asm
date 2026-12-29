@@ -13,6 +13,7 @@ default rel
 %include "kernels/conv2d_im2col.asm"
 %include "models/taehv_dec.asm"
 %include "models/wan_vae_dec.asm"
+%include "kernels/taehv_enc.asm"
 
 %include "sys/y4m.asm"
 

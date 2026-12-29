@@ -7,26 +7,20 @@ and approximate transcendental functions and can change INT8 rounding.
 """
 
 import argparse
-import base64
 import ctypes as c
 import os
-import re
 import subprocess
 from pathlib import Path
 
 
 def run_remote(parser, args):
-    for name in ("remote_host", "ssh_key", "remote_dir", "remote_python"):
-        if not getattr(args, name):
-            parser.error(f"provide --{name.replace('_', '-')} or WAN_{name.upper()}")
-    host = args.remote_host
-    if host.startswith("-") or any(c.isspace() for c in host):
-        parser.error("invalid remote host")
-    directory = args.remote_dir.replace("\\", "/").rstrip("/")
-    if not re.fullmatch(r"[A-Za-z]:/[\w ./-]+", directory):
-        parser.error("expected an absolute Windows --remote-dir")
-    opts = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", args.ssh_key]
-    subprocess.run(["scp", *opts, __file__, args.cubin, f"{host}:{directory}/"], check=True)
+    if __package__:
+        from .remote_ssh import run_cuda
+    else:
+        from remote_ssh import run_cuda
+
+    files = [__file__, str(args.cubin)]
+
     command = [args.remote_python, Path(__file__).name, "--cubin", args.cubin.name]
     if args.dit:
         command += ["--dit", "--wbin-name", args.wbin_name, "--prompt-name", args.prompt_name]
@@ -34,12 +28,7 @@ def run_remote(parser, args):
             command.append("--fast")
         if args.reference:
             command += ["--reference", str(args.reference)]
-    quoted = " ".join("'" + part.replace("'", "''") + "'" for part in command)
-    script = (f"$ErrorActionPreference='Stop'\nSet-Location -LiteralPath '{directory}'\n"
-              f"& {quoted}\nexit $LASTEXITCODE")
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    subprocess.run(["ssh", *opts, host, "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded],
-                   check=True)
+    run_cuda(parser, args, files, command)
 
 
 def load(cubin, dit=False):
@@ -500,6 +489,8 @@ if __name__ == "__main__":
     parser.add_argument("--cubin", type=Path, default=Path("sm61.cubin"))
     parser.add_argument("--remote-host", default=os.getenv("WAN_REMOTE_HOST"))
     parser.add_argument("--ssh-key", default=os.getenv("WAN_SSH_KEY"))
+    parser.add_argument("--ssh-timeout", type=int, default=600, help="remote CUDA command timeout in seconds")
+    parser.add_argument("--ssh-bin", default=os.getenv("WAN_SSH_BIN"))
     parser.add_argument("--remote-dir", default=os.getenv("WAN_REMOTE_DIR"))
     parser.add_argument("--remote-python", default=os.getenv("WAN_REMOTE_PYTHON"))
     parser.add_argument("--wbin-name", default=os.getenv("WAN_WBIN_NAME"))

@@ -61,6 +61,11 @@ section .bss
 system: resq 1
 runtime: resq 1
 bs: resq 1
+%ifndef GP104_UNIFIED
+%ifdef GP104_VA64_PROBE
+tsc_ms: resq 1
+%endif
+%endif
 image: resq 1
 conin: resq 1
 proto: resq 1
@@ -113,6 +118,27 @@ efi_main:
     mov rax,[rdx+88]
     mov [runtime],rax
     call serial_init
+%ifndef GP104_UNIFIED
+%ifdef GP104_VA64_PROBE
+    ; The standalone probe has no model loader to calibrate the dispatch timeout.
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    mov rbx,rax
+    mov ecx,50000
+    call [r12+0xf8]
+    test rax,rax
+    jnz boot_error
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    sub rax,rbx
+    xor edx,edx
+    mov ecx,50
+    div rcx
+    mov [tsc_ms],rax
+%endif
+%endif
     allocate log_buf,16
     lea rcx,[gop_guid]
     xor edx,edx
@@ -308,6 +334,7 @@ efi_main:
     mov rax,[gt_out_ptr]
     lea rdx,[rax+GT_OUT_BYTES]
     call map_range
+    call live_map
     jmp .no_train_map
 .map_vae:
     mov rax,[gv_wbin_ptr]
@@ -382,10 +409,15 @@ efi_main:
     mov ecx,[latent_count]
     call fill_normal
 .skip_init_lat:
+    cmp byte [live_mode],0
+    jne live_start
 %endif
     call probe_gpu
 restore:
     mov rsp,[fw_rsp]
+%ifdef GP104_UNIFIED
+    call live_stop
+%endif
     call cleanup_gpu
     mov r9,[firmware_cr3]
     mov esi,[firmware_pat]
@@ -441,10 +473,21 @@ restore:
 .save_train:
     cmp byte [gt_ok],1
     jne finish
+    cmp byte [live_mode],0
+    je .normal
+    call live_save
+    jmp finish
+.normal:
     call gp_save_lora
     test rax,rax
     jnz finish
     line 'LORA_OUT.ST_OK'
+    cmp dword [gt_preview_every],0
+    je finish
+    call gp_save_preview
+    test rax,rax
+    jnz finish
+    line 'PREVIEW.F32_OK'
 %endif
 finish:
     cmp byte [auto_mode],0

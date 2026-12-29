@@ -1184,6 +1184,9 @@ gv_upsample:
 
 ; Main bare-metal 3D WAN_VAE execution entry (jumped from dispatch_vec when gp_vae_mode != 0).
 gp104_vae_run:
+    mov [dispatch_rsp],rsp
+    call gp104_therm_guard
+    jc gp104_abort_run
     mov qword [gv_vram_cur],GV_VRAM_BASE
     mov qword [gv_vram_peak],GV_VRAM_BASE
 
@@ -1268,6 +1271,8 @@ gp104_vae_run:
     line 'VAE_START'
 
 .chunk_loop:
+    call gp104_therm_guard
+    jc gp104_abort_run
     cmp qword [gv_left],0
     je .chunks_done
     call ticks
@@ -1341,6 +1346,7 @@ gp104_vae_run:
     mov rax,[gv_tcur]
     add [gv_start],rax
 
+    call gp104_sync
     say 'VAE_CHUNK='
     mov rax,[gv_chunk_idx]
     call decimal
@@ -1354,6 +1360,7 @@ gp104_vae_run:
     jmp .chunk_loop
 
 .chunks_done:
+    call gp104_sync
     call gr_idle
     jc gp_dispatch_error
 
@@ -1405,10 +1412,10 @@ gp104_vae_run:
 .overflow:
     line 'VAE_ARENA_OVERFLOW'
 .fail:
-    ret
+    jmp gp104_abort_run
 .nonfinite:
     line 'VAE_NONFINITE'
-    ret
+    jmp gp104_abort_run
 
 ; Chunked FAT32 export of \GPU_RGB.F32 after firmware restoration, with readback CRC32 check.
 ; Returns rax=0 on exact match.

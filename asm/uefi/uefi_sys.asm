@@ -131,7 +131,11 @@ hud_prev:    db "LIVE PREVIEW  STEP ",0
 hud_decode:  db "DECODING TAEHV VIDEO LATENTS...",0
 hud_decode_v: db "DECODING WAN2.1 3D CAUSAL VAE...",0
 hud_play:    db "SPACE:PLAY ARROWS:SCRUB R:SEED 123:RES S [] P M:MUTE ESC:EXIT",0
+%ifndef UEFI_BS
+hud_menu:    db "L:LIVE ENTER:RUN 123:RES []:FRAMES S:STEPS R:SEED P:PROMPT M:MUTE Q:EXIT",0
+%else
 hud_menu:    db "ENTER:RUN 123:RES []:FRAMES S:STEPS R:SEED P:PROMPT M:MUTE Q:EXIT",0
+%endif
 hud_m_res:   db "RES ",0
 hud_m_x:     db "X",0
 hud_m_fr:    db "  FRAMES ",0
@@ -1638,6 +1642,16 @@ uefi_start_menu:
     je uefi_shutdown
     cmp edx, 'Q'
     je uefi_shutdown
+%ifndef UEFI_BS
+    cmp edx,'l'
+    je .live
+    cmp edx,'L'
+    jne .regular
+.live:
+    call live_menu
+    jmp .redraw
+.regular:
+%endif
     cmp edx, 13                         ; Enter starts generation
     je .done
     cmp edx, 10
@@ -2838,7 +2852,11 @@ efi_main:
     mov esi, 1
     call timed_load
     test rax, rax
+%ifndef UEFI_BS
+    jz .missing_inputs
+%else
     jz fatal
+%endif
     mov [wbin_ptr], rax
     mov [wbin_size], rdx
     mov rax, rdx
@@ -2893,7 +2911,19 @@ efi_main:
     load_decoder path_taehv, taehv, 2, str_load_t
     mov rax, [wan_vae_ptr]
     or rax, [taehv_ptr]
+%ifndef UEFI_BS
+    jnz .inputs_ready
+.missing_inputs:
+    cmp dword [cfg_autotest],0
+    jne fatal
+    cmp qword [fb_base],0
+    je fatal
+    call uefi_start_menu
+    jmp .missing_inputs
+.inputs_ready:
+%else
     jz fatal
+%endif
     cmp dword [cfg_autotest], 0
     jne .skip_start_menu
     cmp dword [cfg_music], 0

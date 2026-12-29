@@ -131,7 +131,7 @@ def _atomic_wbin(path):
 
 def write_state(path, params, kind, config, ids, round_reference=False, quant="fp16"):
     # VAE layout revision 1 at offset 60: [O,(T),H,W,I].
-    if kind in (2, 3, 4, 5, 7):
+    if kind in (2, 3, 4, 5, 7, 8):
         config = list(config) + [0]*(11-len(config)) + [1]
     # Stream individual panels to keep peak RAM independent of output size.
     with _atomic_wbin(path) as stream:
@@ -151,7 +151,7 @@ def write_state(path, params, kind, config, ids, round_reference=False, quant="f
             if packed:
                 if round_reference and not use_i8:
                     t.copy_(t.half().float())
-                if kind in (2, 3) and t.ndim == 4:
+                if kind in (2, 3, 8) and t.ndim == 4:
                     t = t.permute(0, 2, 3, 1)
                 t = t.flatten(1)
             if nv:
@@ -177,6 +177,20 @@ def write_state(path, params, kind, config, ids, round_reference=False, quant="f
 
 def export_decoder(path,model,quant="fp16"):
     export(path,model,2,[16,32,16,16,16,0,1,1,3],decoder_ids(),quant)
+
+
+def export_taehv_enc(path, src=None):
+    """Export Wan 2.1 encoder in execution order. With no source, make a fixture."""
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(42)
+        core = tae["_TAEHVCore"](checkpoint_path=None)
+    if src is not None:
+        state = checkpoint(src)
+        core.encoder.load_state_dict({k.removeprefix("encoder."): state[k]
+                                      for k in state if k.startswith("encoder.")})
+    # RGB, hidden, latent, temporal strides, spatial reduction.
+    export(path, core.encoder, 8, [3, 64, 16, 2, 2, 1, 8], range(64))
+    return core.eval()
 
 
 def wan_tiny():
@@ -557,7 +571,7 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="build", type=Path)
-    parser.add_argument("--mode", choices=["tiny","wan1.3b","taehv","wan_vae","wan_vae_enc"], default="tiny")
+    parser.add_argument("--mode", choices=["tiny","wan1.3b","taehv","taehv_enc","wan_vae","wan_vae_enc"], default="tiny")
     parser.add_argument("--src", type=Path)
     parser.add_argument("--lora", type=Path)
     parser.add_argument("--lora-scale", type=float, default=1.)
@@ -574,6 +588,10 @@ if __name__ == "__main__":
         fixtures(args.out, args.quant)
     elif args.mode == "taehv":
         convert_tae(args.src, args.out/"taew2_1.wbin", args.quant)
+    elif args.mode == "taehv_enc":
+        if args.quant != "fp16":
+            parser.error("taehv_enc requires fp16")
+        export_taehv_enc(args.out/"TAEHV_ENC.WBIN", args.src)
     elif args.mode == "wan_vae_enc":
         if args.quant != "fp16":
             parser.error("wan_vae_enc requires fp16")

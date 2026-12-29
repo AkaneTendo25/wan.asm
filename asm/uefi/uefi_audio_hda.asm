@@ -14,6 +14,8 @@ hda_msg: db 'HDA RUN 44100 stereo MUSIC.MOD',13,10,0
 hda_embedded: db 'HDA RUN 44100 stereo embedded',13,10,0
 mute_msg: db 'HDA toggle',13,10,0
 section .bss
+hda_command: resw 1
+hda_touched: resb 1
 hda_bar: resq 1
 hda_bdf: resd 1
 hda_dma: resq 1
@@ -55,6 +57,15 @@ hda_find:
     jb .scan
     ret
 .found:
+%ifndef UEFI_BS
+    cmp byte [auto_mode],0
+    je .vendor_ok
+    mov eax,r8d
+    call hda_config
+    cmp ax,0x8086
+    jne .next
+.vendor_ok:
+%endif
     lea eax,[r8+16]
     call hda_config
     test al,1
@@ -213,8 +224,10 @@ hda_start:
     call hda_find
 %endif
     mov rbx,[hda_bar]
+%ifdef UEFI_BS
     test rbx,rbx
     jz hda_done
+%endif
     lea rdi,[mod_path]
     xor esi,esi
     call timed_load
@@ -296,10 +309,17 @@ hda_start:
     mov qword [hda_dma],0
     jmp hda_done
 .play:
+    test rbx,rbx
+    jz hda_done
     mov r15,rsp
     mov eax,[hda_bdf]
     add eax,4
     call hda_config
+    cmp byte [hda_touched],0
+    jne .cmd_saved
+    mov [hda_command],ax
+    mov byte [hda_touched],1
+.cmd_saved:
     or ax,6
     out dx,ax
     mov dword [rbx+0x20],0
@@ -416,7 +436,16 @@ hda_start:
     lea rsi,[hda_msg]
     lea rax,[embedded_mod]
     cmp r12,rax
+    je .embedded_log
+%ifdef GP104_LIVE
+    lea rax,[live_embedded_mod]
+    cmp r12,rax
     jne .log
+.embedded_log:
+%else
+    jne .log
+.embedded_log:
+%endif
     lea rsi,[hda_embedded]
 .log:
     call serial_str
@@ -426,6 +455,13 @@ hda_failed:
 hda_done:
     restore
 
+%ifndef UEFI_BS
+hda_play_pcm:
+    save
+    mov rbx,[hda_bar]
+    mov r12,[mod_base]
+    jmp hda_start.play
+%endif
 hda_toggle:
     mov rax,[hda_stream]
     test rax,rax

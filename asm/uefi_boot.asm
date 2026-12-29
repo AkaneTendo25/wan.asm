@@ -14,6 +14,7 @@
 %include "kernels/conv2d_im2col.asm"
 %include "models/taehv_dec.asm"
 %include "models/wan_vae_dec.asm"
+%include "kernels/taehv_enc.asm"
 %include "models/wan_dit.asm"
 %include "kernels/gemm_q4.asm"
 %include "models/umt5_enc.asm"
@@ -68,12 +69,14 @@ gp_or_cpu_vae:
     restore
 
 %define GP104_UNIFIED
+%define GP104_LIVE
 %unmacro say 1
 %unmacro restore 0
 %define gdt gp_gdt
 %define gdtr gp_gdtr
 %define idtr gp_idtr
 %define idt gp_idt
+menu_fb equ fb_base
 %define fb_base gp_fb_base
 %define height gp_height
 %define key gp_key
@@ -81,6 +84,7 @@ gp_or_cpu_vae:
 %define vectors gp_vectors
 %define panic gp_panic
 %include "uefi/uefi_gp104_probe.asm"
+%include "uefi/gp104_live.inc"
 %endif
 
 ; Section end markers & exact PE32+ size calculations

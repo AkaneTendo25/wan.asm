@@ -101,3 +101,59 @@ def test_train_kernels_remote(train_cubin):
         check=True,
         cwd=ROOT,
     )
+
+
+@pytest.mark.parametrize("op", ["nt", "nn", "tn"])
+def test_fp32_dot_schedule(train_cubin, op):
+    """Decode the assembled shared loads, dependencies and ordered reduction."""
+    import struct
+
+    raw, symbols, _ = train_cubin
+    code = raw.read_bytes()
+    label = f"gemm_fp32_{op}_sm61.L_g{op}_loop"
+    start = next(int(line.split()[0], 16) for line in symbols.read_text().splitlines()
+                 if line.endswith(" " + label))
+    pairs = []
+    regs = {}
+    waits = 0
+    shared = []
+    for pc in range(start, start + 1024, 32):
+        ctrl, *words = struct.unpack_from("<4Q", code, pc)
+        for word in words:
+            wait = (ctrl >> 11) & 63
+            if word >> 48 == 0xf0a8:
+                assert ctrl & 31 == 15
+                shared.append(("bar", wait))
+            elif word >> 48 == 0xef5c:
+                assert ctrl & 15 == 4 and (ctrl >> 8) & 7 == 0
+                shared.append(("sts", wait))
+            elif word >> 48 == 0xef4c:
+                # The leading barrier protects the previous iteration's reads.
+                assert shared == [("bar", 0), ("sts", 0), ("sts", 1), ("bar", 1)]
+                base = (word >> 8) & 255
+                assert base in (17, 18)
+                assert ((ctrl >> 5) & 7) == base - 16
+                regs[word & 255] = (base, (word >> 20) & 0xffffff)
+            elif word >> 48 == 0x5980:
+                assert word & 255 == (word >> 39) & 255 == 19
+                assert (ctrl & 15) >= 6
+                assert wait == (6 if len(pairs) % 4 == 0 else 0)
+                waits += bool(wait)
+                pairs.append((regs[(word >> 8) & 255], regs[(word >> 20) & 255]))
+            ctrl >>= 21
+        if len(pairs) >= 16:
+            break
+    assert pairs == [((17, k * 4), (18, k * 68)) for k in range(16)]
+    assert waits == 4
+
+
+@pytest.mark.parametrize("rows", [1, 15, 16, 17, 240, 512, 1560])
+def test_gemm_bench_shapes(rows):
+    from tools.run_sm61_train_remote import gemm_cases
+
+    cases = list(gemm_cases(rows))
+    assert len(cases) == 12
+    for op, m, n, k in cases:
+        assert max(m*n, m*k, k*n) <= max(rows, 16)*8960
+        assert sorted((m, n, k)) in (sorted((rows, 16, 1536)), sorted((rows, 16, 8960)))
+        assert (k if op == "tn" else m) == rows

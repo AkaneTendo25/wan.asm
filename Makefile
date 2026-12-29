@@ -11,7 +11,7 @@ build/libwan_kernels.so: build/core.o
 	ld -shared -z text -z noexecstack -o $@ $<
 build/wan.asm.bin: build/core.o
 	ld -static -nostdlib -z noexecstack -s -o $@ $<
-build/BOOTX64.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES) asm/uefi/uefi_gp104_probe.asm $(wildcard asm/uefi/gp104*.inc) asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc
+build/BOOTX64.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES) examples/neon_highway.mod asm/uefi/uefi_gp104_probe.asm $(wildcard asm/uefi/gp104*.inc) asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror $< -o $@
 
@@ -19,7 +19,7 @@ build/BOOTX64_UEFI_BS.EFI: asm/uefi_boot.asm $(UEFI_COMMON_SOURCES)
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror -DUEFI_BS $< -o $@
 
-build/BOOTX64_GP104.EFI: asm/uefi/uefi_gp104_probe.asm asm/uefi/gp104_pascal.inc asm/uefi/gp104_fw.inc asm/uefi/gp104_acr.inc asm/uefi/gp104_compute.inc asm/uefi/gp104_gr.inc asm/uefi/uefi_pe.inc asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc
+build/BOOTX64_GP104.EFI: asm/uefi/uefi_gp104_probe.asm asm/uefi/gp104_pascal.inc asm/uefi/gp104_clk.inc asm/uefi/gp104_fw.inc asm/uefi/gp104_acr.inc asm/uefi/gp104_compute.inc asm/uefi/gp104_gr.inc asm/uefi/uefi_pe.inc asm/gpu/sm61_kernels.asm asm/gpu/sm61_train_kernels.asm asm/gpu/sm61_vae_kernels.asm asm/gpu/sass_sm61.inc
 	mkdir -p build
 	nasm -f bin -Iasm/ -Werror $< -o $@
 

@@ -1,12 +1,11 @@
 ; Bare-metal GP104 (sm_61) 30-layer W8A32 QLoRA trainer for UEFI BOOTX64.EFI.
-; Fits F=1..5 (seq <= 7808, rank <= 16, 300 adapters) inside the 64-bit
+; Fits positive F and even H,W (seq <= 7808, rank <= 16, 300 adapters) inside the 64-bit
 ; PD1[1..13] VA window (0x20000000..0x1C0000000, up to 6.5 GiB VRAM).
 ; Zero OS, zero CUDA, zero atomics, zero global cross-attn KV cache.
 
 GT_WEIGHTS_BASE equ 0x20000000
 GT_ARENA_LIMIT  equ 0x1C0000000
 GT_MAX_SEQ      equ 7808
-GT_MAX_F_LAT    equ 5
 GT_MAX_RANK     equ 16
 GT_LAYERS       equ 30
 GT_MODS_PER_L   equ 10
@@ -35,6 +34,7 @@ GT_ENT_SIZE equ 48
 section .rodata
 gt_dat_name:    dw __utf16__('\TRAIN.DAT'),0
 gt_cfg_name:    dw __utf16__('\TRAIN.CFG'),0
+gt_preview_name: dw __utf16__('\PREVIEW.F32'),0
 gt_out_name:    dw __utf16__('\LORA_OUT.ST'),0
 
 gt_wbin_expect:
@@ -71,6 +71,8 @@ gt_cfg_k_wd:      db 'wd_e6',0
 gt_cfg_k_clip:    db 'clip_e6',0
 gt_cfg_k_shift:   db 'shift_e6',0
 gt_cfg_k_fixed_t: db 'fixed_t_e6',0
+gt_cfg_k_preview_every: db 'preview_every',0
+gt_cfg_k_preview_seed: db 'preview_seed',0
 gt_cfg_k_seed:    db 'seed',0
 
 gt_one_f:       dd __float32__(1.0)
@@ -90,7 +92,8 @@ section .bss
 alignb 8
 gp_train_mode:  resb 1
 gt_ok:          resb 1
-                resb 6
+gt_b0_trace:    resb 1
+                resb 5
 gt_dat_ptr:     resq 1
 gt_dat_size:    resq 1
 gt_dat_alloc:   resq 1
@@ -102,6 +105,17 @@ gt_dat_stride:  resd 1
 gt_f_lat:       resd 1
 gt_h_lat:       resd 1
 gt_w_lat:       resd 1
+gt_preview_every: resd 1
+gt_preview_seed:  resd 1
+gt_preview_crc:   resd 1
+gt_preview_idx:   resd 1
+gt_forward_time:  resd 1
+gt_checkpoint:    resd 1
+gt_preview_ptr:   resq 1
+gt_preview_rng:   resq 1
+gt_preview_t0:    resq 1
+gt_target_live:   resb 1
+alignb 4
 
 ; Training hyperparameters (configured via TRAIN.CFG or defaults)
 gt_steps:       resd 1
@@ -245,6 +259,8 @@ gt_cfg_defaults:
     mov dword [gt_clip_e6],1000000
     mov dword [gt_shift_e6],3000000
     mov dword [gt_fixed_t_e6],0
+    mov dword [gt_preview_every],0
+    mov dword [gt_preview_seed],123
     mov dword [gt_seed],1337
     jmp gt_cfg_finalize
 
@@ -395,8 +411,20 @@ gt_parse_cfg:
 .try_seed:
     lea rdi,[gt_cfg_k_seed]
     call gt_key_eq
-    jnc .skip_eol
+    jnc .try_every
     mov [gt_seed],edx
+    jmp .skip_eol
+.try_every:
+    lea rdi,[gt_cfg_k_preview_every]
+    call gt_key_eq
+    jnc .try_preview_seed
+    mov [gt_preview_every],edx
+    jmp .skip_eol
+.try_preview_seed:
+    lea rdi,[gt_cfg_k_preview_seed]
+    call gt_key_eq
+    jnc .skip_eol
+    mov [gt_preview_seed],edx
 .skip_eol:
     cmp r12,r13
     jae .done
@@ -500,7 +528,9 @@ gt_key_eq:
 
 ; xorshift64* uniform in (0, 1], returned in ST(0).
 gt_uniform:
-    mov rax,[gt_rng_state]
+    lea rsi,[gt_rng_state]
+gt_uniform_state:
+    mov rax,[rsi]
     mov rdx,rax
     shr rdx,12
     xor rax,rdx
@@ -510,7 +540,7 @@ gt_uniform:
     mov rdx,rax
     shr rdx,27
     xor rax,rdx
-    mov [gt_rng_state],rax
+    mov [rsi],rax
     mov rdx,2685821657736338717
     imul rax,rdx
     shr rax,32
@@ -523,14 +553,16 @@ gt_uniform:
 
 ; Box-Muller standard normal pair returned in ST(0) and ST(1).
 gt_normal_pair:
-    call gt_uniform
+    lea rsi,[gt_rng_state]
+gt_normal_state:
+    call gt_uniform_state
     fldln2
     fxch
     fyl2x
     fadd st0,st0
     fchs
     fsqrt
-    call gt_uniform
+    call gt_uniform_state
     fldpi
     fmulp
     fadd st0,st0
@@ -542,12 +574,14 @@ gt_normal_pair:
 
 ; Fill ecx float32 values at rdi with N(0, 1) using gt_normal_pair.
 gt_fill_normal:
+    lea rsi,[gt_rng_state]
+gt_fill_normal_state:
     push rbx
     mov ebx,ecx
 .pair:
     test ebx,ebx
     jz .done
-    call gt_normal_pair
+    call gt_normal_state
     fstp dword [rdi]
     add rdi,4
     dec ebx
@@ -574,6 +608,10 @@ gt_init_arena:
     add rax,255
     and rax,-256
     mov [gt_arena_base],rax
+    mov ecx,[seq]
+    dec ecx
+    cmp ecx,GT_MAX_SEQ
+    jae .overflow
     mov rbp,rax                 ; 64-bit bump cursor in rbp
     mov r10,[gt_arena_limit]
     test r10,r10
@@ -1177,51 +1215,17 @@ gp_load_train:
     jz .bad
     mov [gt_dat_count],eax
     mov eax,[rsi+16]
-    test eax,eax
-    jz .bad
-    cmp eax,GT_MAX_F_LAT        ; F=1..5 (up to 17 frames) inside 64-bit PD1[1..13] arena
+    mov edx,[rsi+20]
+    mov ecx,[rsi+24]
+    call d_set_geometry
+    jc .bad
+    cmp dword [seq],GT_MAX_SEQ
     ja .bad
-    mov [gt_f_lat],eax
-    mov r9d,eax
-    mov eax,[rsi+20]            ; h_lat
-    test eax,1
-    jnz .bad
-    test eax,eax
-    jz .bad
-    mov [gt_h_lat],eax
-    mov ecx,[rsi+24]            ; w_lat
-    test ecx,1
-    jnz .bad
-    test ecx,ecx
-    jz .bad
-    mov [gt_w_lat],ecx
     cmp dword [rsi+28],GT_TEXT_LEN
     jne .bad
     cmp dword [rsi+32],GT_TEXT_DIM
     jne .bad
 
-    ; Derive grid_w, grid_h, seq (64-bit overflow-safe), pixels_w, volume, latent_count
-    mov [pixels_w],ecx
-    mov edx,ecx
-    shr edx,1
-    mov [grid_w],edx
-    mov r8d,eax
-    shr r8d,1
-    mov [grid_h],r8d
-    imul rdx,r8                 ; 64-bit grid_w * grid_h
-    test rdx,rdx
-    jz .bad
-    cmp rdx,GT_MAX_SEQ
-    ja .bad
-    imul rdx,r9                 ; 64-bit f_lat * grid_h * grid_w
-    cmp rdx,GT_MAX_SEQ
-    ja .bad
-    mov [seq],edx
-    imul eax,ecx                ; safe: h_lat * w_lat <= 4 * seq <= 31232
-    imul eax,r9d                ; safe: f_lat * h_lat * w_lat = 4 * seq <= 31232
-    mov [volume],eax
-    imul edx,eax,16
-    mov [latent_count],edx
     ; Check exact file size: 64 + count * (latent_count*2 + 512*4096*2)
     mov eax,[latent_count]
     shl eax,1
@@ -1305,7 +1309,6 @@ gt_upload_weights:
     push rbx
     push rbp
     push r13
-    sub rsp,64
     mov rbx,[wbin_ptr]
     add rbx,128
     mov ebp,GT_WEIGHTS_BASE
@@ -1315,6 +1318,34 @@ gt_upload_weights:
     cmp eax,3000
     jae .bad
     mov [r13+rax*4],ebp
+    call gt_prepare_weight
+    jc .bad
+    lea rdx,[rbp+rcx]
+    cmp rdx,[gt_arena_limit]
+    ja .bad
+    mov rdi,rbp
+    mov rbp,rdx
+    call gp104_ce_h2d
+    add rbx,64
+    mov rax,rbx
+    sub rax,[wbin_ptr]
+    cmp eax,GT_WBIN_TABLE
+    jb .tensor
+    mov rax,rbp
+    clc
+    jmp .out
+.bad:
+    stc
+.out:
+    pop r13
+    pop rbp
+    pop rbx
+    ret
+
+; RBX = WBIN descriptor. Return RSI and RCX for the exact VRAM layout.
+; Replay must unpack again from WBIN, since d_scratch is transient.
+gt_prepare_weight:
+    sub rsp,64
     mov rdx,[rbx+8]             ; file offset (64-bit)
     mov rcx,[rbx+16]            ; byte size (64-bit)
     mov rax,rdx
@@ -1325,7 +1356,7 @@ gt_upload_weights:
     mov rsi,[wbin_ptr]
     add rsi,rdx
     cmp dword [rbx+24],2        ; rank == 2?
-    jne .upload
+    jne .ready
     mov r8d,[rbx+28]            ; N (rows)
     mov r9d,[rbx+32]            ; K (cols)
     test r8d,r8d
@@ -1335,7 +1366,7 @@ gt_upload_weights:
     cmp dword [rbx+4],3         ; kind == 3 (INT8 paneled)?
     je .int8
     cmp dword [rbx+4],2         ; kind == 2 (FP16 paneled [N/16, K, 16])?
-    jne .upload                 ; kind == 0 (FP32) is already row-major [N, K]!
+    jne .ready                  ; kind == 0 (FP32) is already row-major [N, K]!
     test r8d,15
     jnz .bad
     mov rax,r8
@@ -1382,7 +1413,7 @@ gt_upload_weights:
     imul ecx,r9d
     shl ecx,2
     mov rsi,[d_scratch]
-    jmp .upload
+    jmp .ready
 .int8:
     test r8d,15
     jnz .bad
@@ -1420,29 +1451,15 @@ gt_upload_weights:
     lea eax,[r9+4]
     imul ecx,eax
     mov rsi,[d_scratch]
-.upload:
-    mov eax,ecx                 ; zero-extend byte count into rax
-    lea rdx,[rbp+rax]
-    cmp rdx,[gt_arena_limit]
-    ja .bad
-    mov rdi,rbp
-    mov rbp,rdx
-    call gp104_ce_h2d
-    add rbx,64
-    mov rax,rbx
-    sub rax,[wbin_ptr]
-    cmp eax,GT_WBIN_TABLE
-    jb .tensor
-    mov rax,rbp
+.ready:
+    test ecx,ecx
+    jz .bad
+    add rsp,64
     clc
-    jmp .out
+    ret
 .bad:
+    add rsp,64
     stc
-.out:
-    lea rsp,[rsp+64]
-    pop r13
-    pop rbp
-    pop rbx
     ret
 
 ; Zero ecx bytes of GPU VRAM starting at 64-bit VA rdi using first 8 MiB of [d_scratch].
@@ -1652,6 +1669,16 @@ gt_init_lora_gpu:
 
 ; Encode text context for sample index eax (0..gt_dat_count-1) into gt_va_ctx.
 gt_encode_context:
+%ifdef GP104_LIVE
+    cmp byte [live_mode],0
+    je .dataset
+    mov rsi,[prompt]
+    mov rdi,[gt_va_txt_f32]
+    mov ecx,GT_TEXT_LEN * GT_TEXT_DIM * 4
+    call gp104_ce_h2d
+    jmp .encode
+.dataset:
+%endif
     imul eax,[gt_dat_stride]
     mov rsi,[gt_dat_ptr]
     add rsi,64
@@ -1663,6 +1690,7 @@ gt_encode_context:
     mov ecx,GT_TEXT_LEN * GT_TEXT_DIM * 2
     call gp104_ce_h2d
     gp_launch64 f16_to_f32, (GT_TEXT_LEN*GT_TEXT_DIM+255)/256, 1, 256, [gt_va_txt_f16], [gt_va_txt_f32], GT_TEXT_LEN*GT_TEXT_DIM
+.encode:
     lea r13,[d_weights]
     mov r8d,[r13+2*4]
     mov r9d,[r13+3*4]
@@ -1672,6 +1700,205 @@ gt_encode_context:
     mov r9d,[r13+5*4]
     gp_launch64 linear, GT_DIM, GT_TEXT_LEN, 32, [gt_va_txt_tmp], r8, r9, [gt_va_ctx], GT_DIM, GT_DIM
     ret
+
+; Failure only. Compare all 15 globals or all 27 tensors of a layer, including
+; INT8 row scales. Use the unused export buffer for D2H, never d_scratch.
+; OFFSET is a byte offset within the unpacked tensor, not the WBIN file.
+gt_verify_layer_weights:
+    imul eax,[gt_arg_layer],64
+    add eax,1000
+    mov edx,27
+    jmp gt_verify_weights
+gt_verify_global_weights:
+    xor eax,eax
+    mov edx,15
+gt_verify_weights:
+    push rbx
+    push rbp
+    push r13
+    push rax                    ; first tensor ID
+    push rdx                    ; number of tensors
+    mov rbx,[wbin_ptr]
+    add rbx,128
+    mov ecx,edx
+    mov r13d,1
+    shl r13d,cl
+    dec r13d                    ; one bit per outstanding ID
+.tensor:
+    mov eax,[rbx]
+    sub eax,[rsp+8]
+    cmp eax,[rsp]
+    jae .next
+    btr r13d,eax
+    jnc .invalid
+    call gt_prepare_weight
+    jc .invalid
+    xor ebp,ebp
+.chunk:
+    mov eax,GP_CHUNK
+    cmp ecx,eax
+    cmovb eax,ecx
+    sub ecx,eax
+    push rcx
+    push rsi
+    push rax
+    mov ecx,eax
+    lea rsi,[d_weights]
+    mov eax,[rbx]
+    mov esi,[rsi+rax*4]
+    add rsi,rbp
+    mov rdi,[gt_out_ptr]
+    call gp104_ce_d2h
+    pop rcx
+    pop rsi
+    mov rdi,[gt_out_ptr]
+    repe cmpsb
+    pop rcx
+    jne .mismatch
+    add ebp,GP_CHUNK
+    test ecx,ecx
+    jnz .chunk
+.next:
+    add rbx,64
+    mov rax,rbx
+    sub rax,[wbin_ptr]
+    cmp eax,GT_WBIN_TABLE
+    jb .tensor
+    test r13d,r13d
+    jnz .invalid
+    cmp dword [rsp+8],0
+    jne .layer_match
+    line 'GLOBAL_WEIGHT_MATCH'
+    jmp .done
+.layer_match:
+    line 'WEIGHT_MATCH'
+    jmp .done
+.mismatch:
+    movzx eax,byte [rsi-1]
+    push rax
+    movzx eax,byte [rdi-1]
+    push rax
+    sub rdi,[gt_out_ptr]
+    lea rbp,[rbp+rdi-1]
+    cmp dword [rbx],15
+    jae .layer_mismatch
+    say 'GLOBAL_WEIGHT_MISMATCH'
+    jmp .details
+.layer_mismatch:
+    say 'WEIGHT_MISMATCH WEIGHT_CORRUPT_LAYER='
+    mov eax,[gt_arg_layer]
+    call decimal
+.details:
+    say ' TENSOR='
+    mov eax,[rbx]
+    call decimal
+    say ' OFFSET='
+    mov eax,ebp
+    call decimal
+    say ' VRAM_HEX='
+    pop rax
+    call hex2
+    say ' RAM_HEX='
+    pop rax
+    call hex2
+    call newline
+    jmp .done
+.invalid:
+    cmp dword [rsp+8],0
+    jne .layer_invalid
+    line 'GLOBAL_WEIGHT_CHECK_INVALID'
+    jmp .done
+.layer_invalid:
+    line 'WEIGHT_CHECK_INVALID'
+.done:
+    add rsp,16
+    pop r13
+    pop rbp
+    pop rbx
+    ret
+
+; Failure replay only. Read one CE chunk at a time (the FFN can exceed
+; d_scratch). RSI = VA, ECX = FP32 count. On CF, EDX = index, EAX = bits.
+gt_b0_scan:
+    push rbx
+    push rbp
+    push r13
+    mov rbx,rsi
+    mov ebp,ecx
+    xor r13d,r13d
+.chunk:
+    mov ecx,GP_CHUNK/4
+    cmp ebp,ecx
+    cmovb ecx,ebp
+    sub ebp,ecx
+    push rcx
+    lea rsi,[rbx+r13*4]
+    mov rdi,[d_scratch]
+    shl ecx,2
+    call gp104_ce_d2h
+    pop rcx
+    mov rsi,[d_scratch]
+.scan:
+    lodsd
+    mov edx,eax
+    and edx,0x7f800000
+    cmp edx,0x7f800000
+    je .bad
+    inc r13d
+    dec ecx
+    jnz .scan
+    test ebp,ebp
+    jnz .chunk
+    jmp .done                   ; TEST cleared CF
+.bad:
+    mov edx,r13d
+    stc
+.done:
+    pop r13
+    pop rbp
+    pop rbx
+    ret
+
+; Check live outputs before reuse. No extra submissions or readbacks
+; during a normal forward/backward pass. Module order is self Q/K/V/O,
+; cross Q/K/V/O, FFN in/out. Abort unwinds via dispatch_rsp.
+%macro gt_b0_check 4-5
+    cmp byte [gt_b0_trace],0
+    je %%done
+    mov rsi,%2
+    mov eax,%3
+    mov ecx,%4
+    imul ecx,eax
+    call gt_b0_scan
+    jnc %%done
+    push rax
+    push rdx
+    say 'B0_STAGE='
+    line %1
+%if %0 = 5
+    say 'B0_MODULE='
+    mov rax,rbx
+    sub rax,rbp
+    xor edx,edx
+    mov ecx,GT_ENT_SIZE
+    div ecx
+    call decimal
+    call newline
+%endif
+    jmp gt_b0_bad_value
+%%done:
+%endmacro
+
+gt_b0_bad_value:
+    say 'B0_INDEX='
+    pop rax
+    call decimal
+    call newline
+    say 'B0_HEX='
+    pop rax
+    call hex8
+    call newline
+    jmp gp104_train_run.report_invalid
 
 ; LoRA forward: dst = W8A32(src) + scale * (src @ A^T) @ B^T
 ; Inputs: rbx = adapter entry ptr (gt_adapters + idx*48),
@@ -1698,6 +1925,7 @@ gt_lora_fwd:
     shr eax,6                   ; (m + 63) / 64
     mov [gt_tmp_gy],eax
     gp_launch64 gemm_w8a32_fwd, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [gt_tmp_w], [gt_tmp_sw], [gt_tmp_b], [gt_arg_dst], [gt_arg_m], [rbx+8], [rbx+4]
+    gt_b0_check 'gemm_w8a32_fwd', [gt_arg_dst], [gt_arg_m], [rbx+8], module
 
     mov eax,[gt_rank]
     add eax,15
@@ -1708,12 +1936,14 @@ gt_lora_fwd:
     shr eax,4
     mov [gt_tmp_gy],eax
     gp_launch64 gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_arg_src], [rbx+16], [gt_va_low], [gt_arg_m], [gt_rank], [rbx+4], __float32__(1.0), 0
+    gt_b0_check 'gemm_fp32_nt_A', [gt_va_low], [gt_arg_m], [gt_rank], module
 
     mov eax,[rbx+8]
     add eax,15
     shr eax,4
     mov [gt_tmp_gx],eax
     gp_launch64 gemm_fp32_nt, [gt_tmp_gx], [gt_tmp_gy], 256, [gt_va_low], [rbx+24], [gt_arg_dst], [gt_arg_m], [rbx+8], [gt_rank], [gt_scale_f], __float32__(1.0)
+    gt_b0_check 'gemm_fp32_nt_B', [gt_arg_dst], [gt_arg_m], [rbx+8], module
     ret
 
 ; LoRA backward: computes dB, dA, and optionally dX (when [gt_arg_dx] != 0).
@@ -1833,11 +2063,13 @@ gt_block_forward:
     ; mod = proj + W[base]
     mov r10d,[r13+0]
     gp_launch64 gate_add, 6*GT_DIM/256, 1, 256, [gt_va_proj], r10, [gt_va_ones], [gt_va_mod]
+    gt_b0_check 'mod', [gt_va_mod], 6, GT_DIM
 
     ; Self-attention
     mov r8,[gt_va_mod]
     add r8,GT_DIM * 4
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_arg_x_in], [gt_va_normed0], r8, [gt_va_mod], 0, 1
+    gt_b0_check 'normed0', [gt_va_normed0], [seq], GT_DIM
     gt_call_lora_fwd [gt_va_normed0], [gt_va_q_raw], 0, [seq]
     gt_call_lora_fwd [gt_va_normed0], [gt_va_k_raw], 1, [seq]
     gt_call_lora_fwd [gt_va_normed0], [gt_va_v_act], 2, [seq]
@@ -1849,15 +2081,22 @@ gt_block_forward:
     lea r13,[r13+rax*4]
     mov r10d,[r13+9*4]
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_q_raw], [gt_va_q], r10, [gt_va_zeros], 1, 0
+    gt_b0_check 'q_norm', [gt_va_q], [seq], GT_DIM
     mov r10d,[r13+10*4]
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_k_raw], [gt_va_k], r10, [gt_va_zeros], 1, 0
+    gt_b0_check 'k_norm', [gt_va_k], [seq], GT_DIM
     gp_launch64 rope_3d, GT_HEADS, [seq], 64, [gt_va_q], [gt_va_q], [gt_va_trig]
+    gt_b0_check 'q_rope', [gt_va_q], [seq], GT_DIM
     gp_launch64 rope_3d, GT_HEADS, [seq], 64, [gt_va_k], [gt_va_k], [gt_va_trig]
+    gt_b0_check 'k_rope', [gt_va_k], [seq], GT_DIM
     gp_launch_3d64 flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_q], [gt_va_k], [gt_va_v_act], [gt_va_attn_o], [gt_va_lse0], [seq], [seq], GT_HEADS
+    gt_b0_check 'self_attn', [gt_va_attn_o], [seq], GT_DIM
+    gt_b0_check 'self_lse', [gt_va_lse0], [seq], GT_HEADS
     gt_call_lora_fwd [gt_va_attn_o], [gt_va_d_tmp], 3, [seq]
     mov r8,[gt_va_mod]
     add r8,2 * GT_DIM * 4
     gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_arg_x_in], r8, [gt_va_mid0]
+    gt_b0_check 'mid0', [gt_va_mid0], [seq], GT_DIM
 
     ; Cross-attention (live K/V recompute, zero KV cache)
     mov eax,[gt_arg_layer]
@@ -1868,6 +2107,7 @@ gt_block_forward:
     mov r10d,[r13+11*4]
     mov r11d,[r13+12*4]
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_mid0], [gt_va_normed1], r10, r11, 0, 0
+    gt_b0_check 'normed1', [gt_va_normed1], [seq], GT_DIM
     gt_call_lora_fwd [gt_va_normed1], [gt_va_cq_raw], 4, [seq]
     gt_call_lora_fwd [gt_va_ctx],     [gt_va_ck_raw], 5, GT_TEXT_LEN
     gt_call_lora_fwd [gt_va_ctx],     [gt_va_cv],     6, GT_TEXT_LEN
@@ -1878,11 +2118,16 @@ gt_block_forward:
     lea r13,[r13+rax*4]
     mov r10d,[r13+21*4]
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_cq_raw], [gt_va_cq], r10, [gt_va_zeros], 1, 0
+    gt_b0_check 'cross_q_norm', [gt_va_cq], [seq], GT_DIM
     mov r10d,[r13+22*4]
     gp_launch64 rmsnorm_mod, GT_TEXT_LEN, 1, 256, [gt_va_ck_raw], [gt_va_ck], r10, [gt_va_zeros], 1, 0
+    gt_b0_check 'cross_k_norm', [gt_va_ck], GT_TEXT_LEN, GT_DIM
     gp_launch_3d64 flash_attn_fwd_lse, [gt_gq], GT_HEADS, 1, 32, 4, 1, [gt_va_cq], [gt_va_ck], [gt_va_cv], [gt_va_c_o], [gt_va_lse1], [seq], GT_TEXT_LEN, GT_HEADS
+    gt_b0_check 'cross_attn', [gt_va_c_o], [seq], GT_DIM
+    gt_b0_check 'cross_lse', [gt_va_lse1], [seq], GT_HEADS
     gt_call_lora_fwd [gt_va_c_o], [gt_va_d_tmp], 7, [seq]
     gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid0], [gt_va_ones], [gt_va_mid1]
+    gt_b0_check 'mid1', [gt_va_mid1], [seq], GT_DIM
 
     ; FFN
     mov r8,[gt_va_mod]
@@ -1890,12 +2135,15 @@ gt_block_forward:
     mov r9,[gt_va_mod]
     add r9,3 * GT_DIM * 4
     gp_launch64 rmsnorm_mod, [seq], 1, 256, [gt_va_mid1], [gt_va_normed2], r8, r9, 0, 1
+    gt_b0_check 'normed2', [gt_va_normed2], [seq], GT_DIM
     gt_call_lora_fwd [gt_va_normed2], [gt_va_ffn_pre], 8, [seq]
     gp_launch64 silu_mul, GT_HIDDEN/256, [seq], 256, [gt_va_ffn_pre], [gt_va_ffn_act], 1
+    gt_b0_check 'gelu', [gt_va_ffn_act], [seq], GT_HIDDEN
     gt_call_lora_fwd [gt_va_ffn_act], [gt_va_d_tmp], 9, [seq]
     mov r8,[gt_va_mod]
     add r8,5 * GT_DIM * 4
     gp_launch64 gate_add, GT_DIM/256, [seq], 256, [gt_va_d_tmp], [gt_va_mid1], r8, [gt_arg_x_out]
+    gt_b0_check 'x_out', [gt_arg_x_out], [seq], GT_DIM
 
     pop r13
     pop rbp
@@ -1986,9 +2234,13 @@ gt_block_backward:
     pop rbx
     ret
 
-; Main bare-metal GPU training entry point (called from dispatch_vec).
-gp104_train_run:
-    mov [dispatch_rsp],rsp
+; GPU session calls run under the dispatch owner's stack/error boundary.
+; Inputs are the validated loader globals and the active GP104 channel.
+gt_session_init:
+    mov byte [gt_target_live],0
+    mov byte [gt_b0_trace],0
+    call gp104_therm_guard
+    jc gp104_abort_run
     lea rsi,[vec_qmd]
     lea rdi,[qmd]
     mov ecx,768 / 4
@@ -2005,15 +2257,26 @@ gp104_train_run:
 .lim_set:
     mov [gt_arena_limit],rax
 
+    call ticks
+    mov [gt_step_t0],rax
     call gt_upload_weights
     jnc .weights_ok
     line 'TRAIN_WEIGHTS_ERROR'
-    ret
+    jmp gp104_abort_run
 .weights_ok:
+    push rax
+    say 'TRAIN_WEIGHTS_MS='
+    call ticks
+    sub rax,[gt_step_t0]
+    xor edx,edx
+    div qword [tsc_ms]
+    call decimal
+    call newline
+    pop rax
     call gt_init_arena
     jnc .arena_ok
     line 'TRAIN_ARENA_OVERFLOW'
-    ret
+    jmp gp104_abort_run
 .arena_ok:
     say 'TRAIN_ARENA_BASE='
     mov rax,[gt_arena_base]
@@ -2049,80 +2312,33 @@ gp104_train_run:
     add rax,999
     mov [gt_rng_state],rax
 
-    ; Encode context once if dataset has 1 clip
-    cmp dword [gt_dat_count],1
-    jne .start_loop
+    ; A newly opened session can preview or accept a live target immediately.
     xor eax,eax
     call gt_encode_context
-.start_loop:
+    call gp104_sync
     call ticks
     mov [gt_total_t0],rax
     line 'TRAIN_START'
 
-.step_loop:
-    call ticks
-    mov [gt_step_t0],rax
-    mov eax,[gt_step_idx]
-    xor edx,edx
-    div dword [gt_dat_count]    ; edx = sample index
-    push rdx
-    cmp dword [gt_dat_count],1
-    je .ctx_ready
-    mov eax,edx
-    call gt_encode_context
-.ctx_ready:
-    pop rdx
-    ; Upload x0_f16 for sample edx -> convert to FP32 x0
-    mov eax,edx
-    imul eax,[gt_dat_stride]
-    mov rsi,[gt_dat_ptr]
-    add rsi,64
-    add rsi,rax
-    mov rdi,[gt_va_x0_f16]
-    mov ecx,[latent_count]
-    shl ecx,1
-    call gp104_ce_h2d
-    mov eax,[latent_count]
-    add eax,255
-    shr eax,8
-    mov [gt_tmp_gx],eax
-    gp_launch64 f16_to_f32, [gt_tmp_gx], 1, 256, [gt_va_x0_f16], [gt_va_x0], [latent_count]
+    ret
 
-    ; Pick t and eps
-    cmp dword [gt_fixed_t_e6],0
-    je .rand_step
-    mov eax,[gt_fixed_t_f]
-    mov [gt_cur_t_f],eax
-    jmp .got_t
-.rand_step:
-    call gt_sample_t
-    mov rdi,[d_scratch]
-    mov ecx,[latent_count]
-    call gt_fill_normal
-    mov rdi,[gt_va_eps]
-    mov rsi,[d_scratch]
+; RSI -> latent_count FP32 cells. Keep this target and current context
+; across steps until the caller clears gt_target_live or starts a session.
+gt_set_target_latent_f32:
+    mov rdi,[gt_va_x0]
     mov ecx,[latent_count]
     shl ecx,2
     call gp104_ce_h2d
-.got_t:
-    movss xmm0,[gt_cur_t_f]
-    mulss xmm0,[gt_thousand_f]
-    movss [gt_cur_t1000_f],xmm0
+    mov byte [gt_target_live],1
+    ret
 
-    ; flow_xt: xt = (1 - t) * x0 + t * eps
-    mov eax,[latent_count]
-    add eax,255
-    shr eax,8
-    mov [gt_tmp_gx],eax
-    gp_launch64 flow_xt, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_xt], [latent_count], [gt_cur_t_f]
-
+; EAX = time embedding input bits, EDX = save training checkpoints.
+gt_velocity:
+    mov [gt_forward_time],eax
+    mov [gt_checkpoint],edx
     ; Patchify + patch_embed + time_embed
-    gp_launch64 patchify, [seq], 1, 64, [gt_va_xt], [gt_va_patches], [gt_va_gather], 0
-    lea r13,[d_weights]
-    mov r8d,[r13+0*4]
-    mov r9d,[r13+1*4]
-    gp_launch64 linear, GT_DIM, [seq], 32, [gt_va_patches], r8, r9, [gt_va_x], 64, GT_DIM
-    gp_launch64 time_embed, 1, 1, 128, [gt_va_freq], [gt_va_t_tmp], [gt_cur_t1000_f]
+    call gp104_train_run.patch_embed
+    gp_launch64 time_embed, 1, 1, 128, [gt_va_freq], [gt_va_t_tmp], [gt_forward_time]
     mov r8d,[r13+6*4]
     mov r9d,[r13+7*4]
     gp_launch64 linear, GT_DIM, 1, 32, [gt_va_t_tmp], r8, r9, [gt_va_q], 256, GT_DIM
@@ -2138,6 +2354,8 @@ gp104_train_run:
     ; Forward 30 layers, saving FP16 block input checkpoints
     xor ebx,ebx
 .fwd_l:
+    cmp dword [gt_checkpoint],0
+    je .block
     mov eax,[gt_seq_d]
     imul rax,rbx
     shl rax,1
@@ -2148,6 +2366,7 @@ gp104_train_run:
     shr eax,8
     mov [gt_tmp_gx],eax
     gp_launch64 f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_x], r8, [gt_seq_d]
+.block:
     mov [gt_arg_layer],ebx
     mov rax,[gt_va_x]
     mov [gt_arg_x_in],rax
@@ -2171,6 +2390,172 @@ gp104_train_run:
     gp_launch64 linear, 64, [seq], 32, [gt_va_normed0], r10, r11, [gt_va_patches], GT_DIM, 64
     gp_launch64 patchify, [seq], 1, 64, [gt_va_patches], [gt_va_vel], [gt_va_scatter], 1
 
+    call gp104_sync
+    ret
+
+; Four resident W8A32 + LoRA evaluations. d_vel is dead outside backward.
+; The last result stays above the 54 MiB unpack workspace in AUTO_BYTES.
+gt_preview_4step:
+    call ticks
+    mov [gt_preview_t0],rax
+    mov eax,[gt_preview_seed]
+    test eax,eax
+    jnz .seeded
+    mov eax,1337
+.seeded:
+    mov [gt_preview_rng],rax
+    mov dword [gt_preview_idx],0
+    mov rax,[d_scratch]
+    add rax,64*1024*1024
+    mov [gt_preview_ptr],rax
+    mov rdi,[gt_va_xt]
+    call .noise
+.step:
+    call gp104_therm_guard
+    jc gp104_abort_run
+    lea rsi,[d_times]
+    mov eax,[gt_preview_idx]
+    mov eax,[rsi+rax*4]
+    xor edx,edx
+    call gt_velocity
+    cmp dword [gt_preview_idx],3
+    je .update
+    mov rdi,[gt_va_d_vel]
+    call .noise
+.update:
+    imul eax,[gt_preview_idx],12
+    lea rbx,[d_euler]
+    add rbx,rax
+    gp_launch64 euler_step, [seq], 1, 64, [gt_va_xt], [gt_va_vel], [gt_va_d_vel], [gt_va_xt], [rbx], [rbx+4], [rbx+8]
+    inc dword [gt_preview_idx]
+    cmp dword [gt_preview_idx],4
+    jb .step
+    call gp104_sync
+    call gp104_therm_guard
+    jc gp104_abort_run
+    mov rdi,[gt_preview_ptr]
+    mov rsi,[gt_va_xt]
+    mov ecx,[latent_count]
+    shl ecx,2
+    call gp104_ce_d2h
+    mov rsi,[gt_preview_ptr]
+    mov ecx,[latent_count]
+.check:
+    lodsd
+    and eax,0x7f800000
+    cmp eax,0x7f800000
+    je .invalid
+    loop .check
+    mov rsi,[gt_preview_ptr]
+    mov ecx,[latent_count]
+    shl ecx,2
+    call crc32_bytes
+    mov [gt_preview_crc],eax
+    say 'PREVIEW_STEP='
+    mov eax,[gt_step_idx]
+    call decimal
+    say ' PREVIEW_MS='
+    call ticks
+    sub rax,[gt_preview_t0]
+    xor edx,edx
+    div qword [tsc_ms]
+    call decimal
+    say ' PREVIEW_CRC32='
+    mov eax,[gt_preview_crc]
+    call hex8
+    call newline
+    mov rax,[gt_preview_ptr]
+    ret
+.invalid:
+    line 'PREVIEW_NONFINITE'
+    jmp gp104_abort_run
+.noise:
+    push rdi
+    mov rdi,[d_scratch]
+    mov ecx,[latent_count]
+    lea rsi,[gt_preview_rng]
+    call gt_fill_normal_state
+    pop rdi
+    mov rsi,[d_scratch]
+    mov ecx,[latent_count]
+    shl ecx,2
+    jmp gp104_ce_h2d
+
+gt_train_one_step:
+    call gp104_therm_guard
+    jc gp104_abort_run
+    call ticks
+    mov [gt_step_t0],rax
+    cmp byte [gt_target_live],0
+    jne .pick_t
+    mov eax,[gt_step_idx]
+    xor edx,edx
+    div dword [gt_dat_count]    ; edx = sample index
+    push rdx
+    cmp dword [gt_dat_count],1
+    je .ctx_ready
+    cmp dword [gt_step_idx],0
+    je .ctx_ready
+    mov eax,edx
+    call gt_encode_context
+.ctx_ready:
+    pop rdx
+    ; Upload x0_f16 for sample edx -> convert to FP32 x0
+    mov eax,edx
+    imul eax,[gt_dat_stride]
+    mov rsi,[gt_dat_ptr]
+    add rsi,64
+    add rsi,rax
+    mov rdi,[gt_va_x0_f16]
+    mov ecx,[latent_count]
+    shl ecx,1
+    call gp104_ce_h2d
+    mov eax,[latent_count]
+    add eax,255
+    shr eax,8
+    mov [gt_tmp_gx],eax
+    gp_launch64 f16_to_f32, [gt_tmp_gx], 1, 256, [gt_va_x0_f16], [gt_va_x0], [latent_count]
+
+.pick_t:
+    ; Pick t and eps
+    cmp dword [gt_fixed_t_e6],0
+    je .rand_step
+    mov eax,[gt_fixed_t_f]
+    mov [gt_cur_t_f],eax
+    jmp .got_t
+.rand_step:
+%ifdef GP104_LIVE
+    cmp byte [live_mode],0
+    je .dataset_t
+    call live_sample_t
+    jmp .noise_t
+.dataset_t:
+%endif
+    call gt_sample_t
+.noise_t:
+    mov rdi,[d_scratch]
+    mov ecx,[latent_count]
+    call gt_fill_normal
+    mov rdi,[gt_va_eps]
+    mov rsi,[d_scratch]
+    mov ecx,[latent_count]
+    shl ecx,2
+    call gp104_ce_h2d
+.got_t:
+    movss xmm0,[gt_cur_t_f]
+    mulss xmm0,[gt_thousand_f]
+    movss [gt_cur_t1000_f],xmm0
+
+    ; flow_xt: xt = (1 - t) * x0 + t * eps
+    mov eax,[latent_count]
+    add eax,255
+    shr eax,8
+    mov [gt_tmp_gx],eax
+    gp_launch64 flow_xt, [gt_tmp_gx], 1, 256, [gt_va_x0], [gt_va_eps], [gt_va_xt], [latent_count], [gt_cur_t_f]
+
+    mov eax,[gt_cur_t1000_f]
+    mov edx,1
+    call gt_velocity
     ; Flow matching loss + d_vel + head backward
     mov eax,[latent_count]
     add eax,255
@@ -2214,6 +2599,7 @@ gp104_train_run:
     dec ebx
     jns .bwd_l
 
+    call gp104_sync
     ; Global L2 grad norm (two-stage zero-atomic reduction)
     gp_launch64 grad_norm_part, 256, 1, 256, [gt_va_grad], [gt_va_partials], [gt_n_params]
     mov r8,[gt_va_scalar]
@@ -2230,11 +2616,11 @@ gp104_train_run:
     mov eax,[gt_stats_host]
     and eax,0x7f800000
     cmp eax,0x7f800000
-    je .nonfinite
+    je gp104_train_run.nonfinite
     mov eax,[gt_stats_host+4]
     and eax,0x7f800000
     cmp eax,0x7f800000
-    je .nonfinite
+    je gp104_train_run.nonfinite
 
     ; Compute clip_scale, bias corrections c1, c2
     movss xmm0,[gt_one_f]
@@ -2281,6 +2667,7 @@ gp104_train_run:
     mov [gt_tmp_gx],eax
     gp_launch64 adamw, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_va_m], [gt_va_v], 0, [gt_n_params], [gt_lr_f], [gt_wd_f], [gt_clip_scale], [gt_b1_f], [gt_b2_f], [gt_c1_f], [gt_c2_f], [gt_eps_f]
 
+    call gp104_sync
     ; Log step metrics: TRAIN_STEP=k LOSS_E6=... GNORM_E6=... TRAIN_STEP_MS=...
     inc dword [gt_step_idx]
     say 'TRAIN_STEP='
@@ -2301,19 +2688,39 @@ gp104_train_run:
     sub rax,[gt_step_t0]
     xor edx,edx
     div qword [tsc_ms]
+%ifdef GP104_LIVE
+    mov [live_step_ms],eax
+%endif
+    call decimal
+    say ' TEMP_C='
+    call gp104_read_temp_c
+    jc .bad_sensor
+    push rax
     call decimal
     call newline
+    pop rax
+    call gp104_check_temp
+    jc gp104_abort_run
+    call .dump_stats
 
-    mov eax,[gt_step_idx]
-    cmp eax,[gt_steps]
-    jb .step_loop
+    ret
+.bad_sensor:
+    line 'INVALID'
+    call gp104_sensor_invalid
+    jmp gp104_abort_run
+.dump_stats:
+    show 'LOSS_HEX=',[gt_stats_host]
+    show 'GNORM_HEX=',[gt_stats_host+4]
+    ret
 
+gt_export_lora_mem:
     ; Convert master FP32 weights -> FP16 into gt_va_grad (no longer needed)
     mov eax,[gt_n_params]
     add eax,255
     shr eax,8
     mov [gt_tmp_gx],eax
     gp_launch64 f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_master], [gt_va_grad], [gt_n_params]
+    call gp104_sync
     call gr_idle
     jc gp_dispatch_error
 
@@ -2337,14 +2744,14 @@ gp104_train_run:
     movzx eax,word [rsi]
     and eax,0x7c00
     cmp eax,0x7c00
-    je .nonfinite
+    je gp104_train_run.bad_export
     add rsi,2
     dec edx
     jnz .chk_f16
     mov eax,[gt_alpha_f]
     and eax,0x7f800000
     cmp eax,0x7f800000
-    je .nonfinite
+    je gp104_train_run.bad_export
     add rbx,rcx
     mov rdi,[gt_out_ptr]
     add rdi,rbx
@@ -2360,6 +2767,30 @@ gp104_train_run:
     call crc32_bytes
     mov [gt_out_crc],eax
     show 'LORA_CRC32_MEM=',[gt_out_crc]
+    ret
+
+; Main bare-metal GPU training entry point (called from dispatch_vec).
+gp104_train_run:
+    mov [dispatch_rsp],rsp
+    call gt_session_init
+.loop:
+    mov ecx,[gt_preview_every]
+    test ecx,ecx
+    jz .next
+    mov eax,[gt_step_idx]
+    xor edx,edx
+    div ecx
+    test edx,edx
+    jnz .next
+    call gt_preview_4step
+.next:
+    mov eax,[gt_step_idx]
+    cmp eax,[gt_steps]
+    jae .done
+    call gt_train_one_step
+    jmp .loop
+.done:
+    call gt_export_lora_mem
     say 'TRAIN_TOTAL_MS='
     call ticks
     sub rax,[gt_total_t0]
@@ -2371,18 +2802,154 @@ gp104_train_run:
     line 'TRAIN_OK'
     ret
 
-.nonfinite:
-    line 'TRAIN_NONFINITE'
+.dump_stats:
+    jmp gt_train_one_step.dump_stats
+.patch_embed:
+    gp_launch64 patchify, [seq], 1, 64, [gt_va_xt], [gt_va_patches], [gt_va_gather], 0
+    lea r13,[d_weights]
+    mov r8d,[r13+0*4]
+    mov r9d,[r13+1*4]
+    gp_launch64 linear, GT_DIM, [seq], 32, [gt_va_patches], r8, r9, [gt_va_x], 64, GT_DIM
     ret
+.check_half:
+    mov ecx,[gt_seq_d]
+    shl ecx,1
+    mov rdi,[d_scratch]
+    call gp104_ce_d2h
+    mov rsi,[d_scratch]
+    mov ecx,[gt_seq_d]
+.check_input:
+    movzx eax,word [rsi]
+    add rsi,2
+    mov edx,eax
+    and edx,0x7c00
+    cmp edx,0x7c00
+    je .bad_half
+    dec ecx
+    jnz .check_input
+    clc
+    ret
+.bad_half:
+    mov edx,[gt_seq_d]
+    sub edx,ecx
+    stc
+    ret
+.nonfinite:
+    call .dump_stats
+    call gp104_therm_guard
+    jc .report_invalid
+    call gt_verify_global_weights
+    ; The backward pass leaves the FP16 block inputs intact. Only on
+    ; failure, find the first nonfinite checkpoint without perturbing
+    ; submission timing during the step. One layer fits in d_scratch.
+    xor ebx,ebx
+.check_layer:
+    mov esi,[gt_seq_d]
+    shl rsi,1
+    imul rsi,rbx
+    add rsi,[gt_va_ckpt]
+    call .check_half
+    jc .bad_input
+    inc ebx
+    cmp ebx,GT_LAYERS
+    jb .check_layer
+    line 'TRAIN_CKPT_FINITE'
+    jmp .report_invalid
+.bad_input:
+    push rax
+    push rdx
+    say 'TRAIN_BAD_CKPT='
+    mov eax,ebx
+    call decimal
+    call newline
+    say 'TRAIN_BAD_INDEX='
+    pop rax
+    call decimal
+    call newline
+    say 'TRAIN_BAD_HALF='
+    pop rax
+    call hex4
+    call newline
+    test ebx,ebx                ; checkpoint zero precedes all blocks
+    jz .report_invalid
+    dec ebx
+    mov [gt_arg_layer],ebx
+    say 'BAD_LAYER='
+    mov eax,ebx
+    call decimal
+    call newline
+    call gp104_therm_guard
+    jc .report_invalid
+    call gt_verify_layer_weights
+
+    ; Match backward rematerialization. The saved input is rounded to
+    ; FP16, so a finite replay cannot exonerate the original FP32 launch.
+    mov byte [gt_b0_trace],1
+    mov eax,[gt_seq_d]
+    imul rax,rbx
+    shl rax,1
+    add rax,[gt_va_ckpt]
+    mov r8,rax
+    mov eax,[gt_seq_d]
+    add eax,255
+    shr eax,8
+    mov [gt_tmp_gx],eax
+    gp_launch64 f16_to_f32, [gt_tmp_gx], 1, 256, r8, [gt_va_x], [gt_seq_d]
+    gt_b0_check 'f16_to_f32', [gt_va_x], [seq], GT_DIM
+    gt_b0_check 'proj', [gt_va_proj], 6, GT_DIM
+    gt_b0_check 'ctx', [gt_va_ctx], GT_TEXT_LEN, GT_DIM
+    mov rax,[gt_va_x]
+    mov [gt_arg_x_in],rax
+    mov [gt_arg_x_out],rax
+    call gt_block_forward
+
+    ; Finite FP32 may overflow on conversion. Use dead gradient storage.
+    mov eax,[gt_seq_d]
+    add eax,255
+    shr eax,8
+    mov [gt_tmp_gx],eax
+    gp_launch64 f32_to_f16, [gt_tmp_gx], 1, 256, [gt_va_x], [gt_va_d_normed], [gt_seq_d]
+    mov rsi,[gt_va_d_normed]
+    call .check_half
+    jnc .replay_finite
+    push rax
+    push rdx
+    line 'B0_STAGE=f32_to_f16'
+    jmp gt_b0_bad_value
+.replay_finite:
+    line 'B0_STAGE=REPLAY_FINITE'
+    jmp .report_invalid
+.bad_export:
+    line 'TRAIN_BAD_EXPORT'
+    call .dump_stats
+.report_invalid:
+    line 'TRAIN_NONFINITE'
+    jmp gp104_abort_run
 
 ; Chunked FAT32 export of \LORA_OUT.ST after firmware restoration, followed by
 ; full readback CRC32 verification into GP104.LOG. Returns rax=0 on exact match.
 gp_save_lora:
+    lea r8,[gt_out_name]
+    mov r9,[gt_out_ptr]
+    mov r10,[gt_out_bytes]
+    jmp gt_save_checked
+
+; Last completed preview only, headerless little-endian FP32 [16,F,H,W].
+gp_save_preview:
+    lea r8,[gt_preview_name]
+    mov r9,[gt_preview_ptr]
+    mov r10d,[latent_count]
+    shl r10d,2
+
+gt_save_checked:
     push rbx
     push rbp
     push r13
-    sub rsp,32
-    lea r8,[gt_out_name]
+    sub rsp,48
+    mov [rsp+32],r8
+    mov [rsp+40],r10
+    mov rbx,r9
+    mov rbp,r10
     call delete_file
     mov rdx,0x800000000000000e
     cmp rax,rdx
@@ -2390,13 +2957,11 @@ gp_save_lora:
     test rax,rax
     jnz .fail
 .create:
-    lea r8,[gt_out_name]
+    mov r8,[rsp+32]
     mov r9,0x8000000000000003
     call open_file
     test rax,rax
     jnz .fail
-    mov rbx,[gt_out_ptr]
-    mov rbp,[gt_out_bytes]
 .write_chunk:
     test rbp,rbp
     jz .flush
@@ -2425,12 +2990,12 @@ gp_save_lora:
     jnz .fail
 
     ; Readback CRC32 verification from FAT32
-    lea r8,[gt_out_name]
+    mov r8,[rsp+32]
     mov r9d,1                   ; Read-only
     call open_file
     test rax,rax
     jnz .fail
-    mov rbp,[gt_out_bytes]
+    mov rbp,[rsp+40]
     mov r13d,-1                 ; running CRC32
 .read_chunk:
     test rbp,rbp
@@ -2460,6 +3025,29 @@ gp_save_lora:
     test rax,rax
     jnz .fail
     not r13d
+%ifdef GP104_LIVE
+    lea rax,[live_cap_path]
+    cmp [rsp+32],rax
+    je live_check_capture
+    lea rax,[live_pcm_path]
+    cmp [rsp+32],rax
+    je live_check_pcm
+%endif
+    lea rax,[gt_preview_name]
+    cmp [rsp+32],rax
+    jne .lora
+    cmp r13d,[gt_preview_crc]
+    jne .fail
+    say 'PREVIEW_BYTES='
+    mov rax,[rsp+40]
+    call decimal
+    say ' PREVIEW_CRC32_DISK='
+    mov eax,r13d
+    call hex8
+    call newline
+    xor eax,eax
+    jmp .out
+.lora:
     say 'LORA_OUT_BYTES='
     mov rax,[gt_out_bytes]
     call decimal
@@ -2479,10 +3067,31 @@ gp_save_lora:
     mov rcx,[file]
     call [rcx+16]
 .fail:
+%ifdef GP104_LIVE
+    lea rax,[live_cap_path]
+    cmp [rsp+32],rax
+    jne .check_pcm
+    line 'LIVE_CAP.BIN_WRITE_ERROR'
+    jmp .write_error
+.check_pcm:
+    lea rax,[live_pcm_path]
+    cmp [rsp+32],rax
+    jne .check_preview
+    line 'LIVE_AUD.PCM_WRITE_ERROR'
+    jmp .write_error
+.check_preview:
+%endif
+    lea rax,[gt_preview_name]
+    cmp [rsp+32],rax
+    jne .lora_fail
+    line 'PREVIEW.F32_ERROR'
+    jmp .write_error
+.lora_fail:
     line 'LORA_OUT.ST_WRITE_ERROR'
+.write_error:
     mov eax,1
 .out:
-    add rsp,32
+    add rsp,48
     pop r13
     pop rbp
     pop rbx

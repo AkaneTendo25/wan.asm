@@ -110,6 +110,7 @@ volume_files:
     volume_entry path_cfg
     volume_entry path_prompt
     volume_entry path_taehv
+    volume_entry live_enc_path
     volume_entry path_wan_vae
     volume_entry path_noise
     volume_entry mod_path
@@ -336,16 +337,20 @@ gp_check_model:
 gp_try_dit:
     cmp byte [fw_ready],1
     jne .cpu
-    cmp dword [seq],D_MAX
-    ja .cpu
+    mov eax,[frames]
+    mov edx,[grid_h]
+    add edx,edx
+    mov ecx,[pixels_w]
+    call d_set_geometry
+    jc .cpu
     cmp dword [steps],4
     jne .cpu
     cmp dword [cfg_dmd],1
     jne .cpu
     ; Preserve custom shift/times for interactive four-step DMD.
     lea rsi,[step_times]
-    lea rdi,[d_times]
-    lea rdx,[d_euler]
+    lea rdi,[d_custom_times]
+    lea rdx,[d_custom_euler]
     mov ecx,4
 .times:
     vmovss xmm0,[rsi]
@@ -505,14 +510,34 @@ gp_try_vae:
     ret
 
 ; Fixed four-step DiT autotest preset.
-; Priority: \TRAIN.DAT -> bare-metal LoRA training; \VAE_RUN.ARM -> bare-metal 3D WAN_VAE; else DiT.
+; Priority: \LIVE_TRAIN.CFG -> live trainer; \TRAIN.DAT -> bare-metal LoRA training; \VAE_RUN.ARM -> bare-metal 3D WAN_VAE; else DiT.
 gp_load_auto:
     sub rsp,40
+    lea r8,[live_cfg_path]
+    mov r9d,1
+    call open_file
+    mov rdx,0x800000000000000e  ; EFI_NOT_FOUND
+    cmp rax,rdx
+    je .train
+    test rax,rax
+    jz .live_opened
+    line 'LIVE_INPUT_ERROR'
+    jmp .open_error
+.live_opened:
+    add rsp,40
+    jmp live_load
+.train:
     lea r8,[gt_dat_name]
     mov r9d,1
     call open_file
+    mov rdx,0x800000000000000e  ; EFI_NOT_FOUND
+    cmp rax,rdx
+    je .check_vae
     test rax,rax
-    jnz .check_vae
+    jz .train_opened
+    line 'TRAIN_INPUT_ERROR'
+    jmp .open_error
+.train_opened:
     mov rcx,[file]
     call [rcx+16]
     add rsp,40
@@ -521,13 +546,26 @@ gp_load_auto:
     lea r8,[gv_arm_name]
     mov r9d,1
     call open_file
+    mov rdx,0x800000000000000e  ; EFI_NOT_FOUND
+    cmp rax,rdx
+    je .dit_auto
     test rax,rax
-    jnz .dit_auto
+    jz .vae_opened
+    line 'VAE_INPUT_ERROR'
+    jmp .open_error
+.vae_opened:
     mov rcx,[file]
     call [rcx+16]
     add rsp,40
     jmp gp_load_vae
+.open_error:
+    mov eax,1
+    add rsp,40
+    ret
 .dit_auto:
+    add rsp,40
+gp_load_model_prompt:
+    sub rsp,40
     mov qword [wbin_ptr],-1
     xor ecx,ecx
     mov edx,2
@@ -576,12 +614,11 @@ gp_load_auto:
     jnz .bad
     test eax,eax
     jz .bad
-    mov dword [grid_w],52
-    mov dword [grid_h],30
-    mov dword [pixels_w],104
-    mov dword [volume],31200
-    mov dword [seq],7800
-    mov dword [latent_count],499200
+    mov eax,5
+    mov edx,60
+    mov ecx,104
+    call d_set_geometry
+    jc .bad
     call ticks
     mov rbx,rax
     mov ecx,50000
