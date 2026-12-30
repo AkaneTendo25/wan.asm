@@ -49,6 +49,12 @@ font5x7:
     db 0x08,0x08,0x3E,0x08,0x08 ; +
     db 0x00,0x7F,0x41,0x41,0x00 ; [
     db 0x00,0x41,0x41,0x7F,0x00 ; ]
+%ifndef UEFI
+    db 0x14,0x14,0x14,0x14,0x14 ; =
+    db 0x63,0x13,0x08,0x64,0x63 ; %
+    db 0x08,0x14,0x22,0x41,0x00 ; <
+    db 0x41,0x22,0x14,0x08,0x00 ; >
+%endif
 
 section .text
 ; Helper: convert 0x00RRGGBB in eax to pixel format (BGRX=1 keeps as-is, RGBX=0 swaps R<->B)
@@ -190,6 +196,19 @@ gop_draw_str:
     cmp eax, 'Z'
     jbe .alpha
 .sym:
+%ifndef UEFI
+%macro hud_symbol 2
+    cmp eax,%1
+    jne %%next
+    mov eax,%2
+    jmp .glyph
+%%next:
+%endmacro
+    hud_symbol '=',44
+    hud_symbol '%',45
+    hud_symbol '<',46
+    hud_symbol '>',47
+%endif
     cmp eax, '.'
     je .dot
     cmp eax, ':'

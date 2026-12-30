@@ -1,0 +1,360 @@
+.version 7.8
+.target sm_86
+.address_size 64
+
+// Slots: Q, K, LSE, map, Sq, Sk, heads, D, scale, range, first, last.
+.visible .entry xray_xattn_token(.param .align 8 .b8 args[96])
+{
+.reg .b64 Q,K,L,O,R,qp,kp,addr;
+.reg .b32 q,sq,sk,heads,dim,lo,hi,h,k,d,stride,i;
+.reg .b16 halfval;
+.reg .f32 scale,lse,acc,dot,x,y;
+.reg .pred p;
+ld.param.u32 sq,[args+32];
+mov.u32 q,%ctaid.x;
+mov.u32 i,%tid.x;
+mad.lo.u32 q,q,256,i;
+setp.ge.u32 p,q,sq;
+@p ret;
+ld.param.u64 O,[args+24];
+mad.wide.u32 O,q,4,O;
+ld.param.u32 heads,[args+48];
+ld.param.u32 dim,[args+56];
+mov.f32 acc,0f00000000;
+setp.eq.u32 p,heads,0;
+@p bra STORE;
+setp.eq.u32 p,dim,0;
+@p bra STORE;
+ld.param.u32 sk,[args+40];
+ld.param.u64 R,[args+72];
+ld.param.u32 lo,[args+80];
+ld.param.u32 hi,[args+88];
+setp.ne.u64 p,R,0;
+@p ld.global.u32 lo,[R];
+@p ld.global.u32 hi,[R+4];
+setp.ge.u32 p,lo,sk;
+@p bra STORE;
+setp.gt.u32 p,lo,hi;
+@p bra STORE;
+sub.u32 i,sk,1;
+min.u32 hi,hi,i;
+ld.param.u64 Q,[args];
+ld.param.u64 K,[args+8];
+ld.param.u64 L,[args+16];
+ld.param.f32 scale,[args+64];
+mul.lo.u32 stride,heads,dim;
+mul.lo.u32 i,q,stride;
+mad.wide.u32 Q,i,2,Q;
+mov.u32 h,0;
+HEAD:
+mad.lo.u32 i,h,sq,q;
+mad.wide.u32 addr,i,4,L;
+ld.global.f32 lse,[addr];
+mov.u32 k,lo;
+TOKEN:
+mul.lo.u32 i,h,dim;
+mad.wide.u32 qp,i,2,Q;
+mad.lo.u32 i,k,stride,i;
+mad.wide.u32 kp,i,2,K;
+mov.u32 d,0;
+mov.f32 dot,0f00000000;
+DOT:
+ld.global.b16 halfval,[qp];
+cvt.f32.f16 x,halfval;
+ld.global.b16 halfval,[kp];
+cvt.f32.f16 y,halfval;
+fma.rn.f32 dot,x,y,dot;
+add.u64 qp,qp,2;
+add.u64 kp,kp,2;
+add.u32 d,d,1;
+setp.lt.u32 p,d,dim;
+@p bra DOT;
+neg.f32 x,lse;
+fma.rn.f32 x,dot,scale,x;
+mul.f32 x,x,0f3fb8aa3b;
+ex2.approx.f32 x,x;
+add.f32 acc,acc,x;
+add.u32 k,k,1;
+setp.le.u32 p,k,hi;
+@p bra TOKEN;
+add.u32 h,h,1;
+setp.lt.u32 p,h,heads;
+@p bra HEAD;
+cvt.rn.f32.u32 x,heads;
+div.rn.f32 acc,acc,x;
+STORE:
+st.global.f32 [O],acc;
+ret;
+}
+
+// Slots: source, optional scales, zeroed histogram, elements, mode, scales count.
+.visible .entry xray_act_hist(.param .align 8 .b8 args[48])
+{
+.shared .align 4 .b32 bins[17];
+.reg .b64 src,scales,out,addr;
+.reg .b32 tid,i,n,mode,ns,stride,v,b,j,peak,t,ptr;
+.reg .b16 hv;
+.reg .f32 x;
+.reg .pred p,clip;
+ld.param.u64 src,[args];
+ld.param.u64 scales,[args+8];
+ld.param.u64 out,[args+16];
+ld.param.u32 n,[args+24];
+ld.param.u32 mode,[args+32];
+ld.param.u32 ns,[args+40];
+mov.u32 tid,%tid.x;
+mov.u32 ptr,bins;
+mad.lo.u32 ptr,tid,4,ptr;
+mov.u32 peak,0;
+setp.lt.u32 p,tid,17;
+@p st.shared.u32 [ptr],peak;
+bar.sync 0;
+mov.u32 stride,%nctaid.x;
+mul.lo.u32 stride,stride,256;
+mov.u32 i,%ctaid.x;
+mad.lo.u32 i,i,256,tid;
+setp.eq.u32 p,i,0;
+@p st.global.u32 [out+68],n;
+@p st.global.u32 [out+76],mode;
+mov.u32 j,i;
+setp.eq.u32 p,mode,0;
+@p bra ELEMENT;
+setp.eq.u64 p,scales,0;
+@p bra ELEMENT;
+SCALE:
+setp.ge.u32 p,j,ns;
+@p bra ELEMENT;
+cvt.u64.u32 addr,j;
+add.u64 addr,addr,scales;
+ld.global.u8 v,[addr];
+max.u32 peak,peak,v;
+sub.u32 t,ns,j;
+setp.le.u32 p,t,stride;
+@p bra ELEMENT;
+add.u32 j,j,stride;
+bra SCALE;
+ELEMENT:
+setp.ge.u32 p,i,n;
+@p bra FLUSH;
+setp.eq.u32 p,mode,0;
+@p bra HALF;
+shr.u32 j,i,1;
+cvt.u64.u32 addr,j;
+add.u64 addr,addr,src;
+ld.global.u8 v,[addr];
+and.b32 t,i,1;
+shl.b32 t,t,2;
+shr.u32 v,v,t;
+and.b32 b,v,15;
+and.b32 t,b,7;
+setp.eq.u32 clip,t,7;
+bra COUNT;
+HALF:
+mad.wide.u32 addr,i,2,src;
+ld.global.b16 hv,[addr];
+cvt.f32.f16 x,hv;
+mov.b32 v,x;
+shr.u32 b,v,28;
+and.b32 b,b,8;
+abs.f32 x,x;
+mov.b32 v,x;
+max.u32 peak,peak,v;
+setp.ge.f32 clip,x,0f40c00000;
+setp.ge.f32 p,x,0f3e800000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f3f400000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f3fa00000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f3fe00000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f40200000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f40600000;
+@p add.u32 b,b,1;
+setp.ge.f32 p,x,0f40a00000;
+@p add.u32 b,b,1;
+COUNT:
+mov.u32 j,bins;
+mad.lo.u32 j,b,4,j;
+atom.shared.add.u32 t,[j],1;
+@clip atom.shared.add.u32 t,[bins+64],1;
+sub.u32 t,n,i;
+setp.le.u32 p,t,stride;
+@p bra FLUSH;
+add.u32 i,i,stride;
+bra ELEMENT;
+FLUSH:
+atom.global.max.u32 t,[out+72],peak;
+bar.sync 0;
+setp.ge.u32 p,tid,17;
+@p ret;
+ld.shared.u32 v,[ptr];
+mad.wide.u32 addr,tid,4,out;
+atom.global.add.u32 t,[addr],v;
+ret;
+}
+
+// Slots: A, B, output, rows, width, alpha. One 256-thread CTA per row.
+// Accumulate Gram matrix in double to retain precision near the poles.
+.visible .entry prompt_slerp_f32(.param .align 8 .b8 args[48])
+{
+.shared .align 8 .b64 gram[768];
+.reg .b64 A,B,O,ap,bp,op;
+.reg .b32 row,width,tid,i,step,ptr,other;
+.reg .f32 x,y,alpha,s0,s1;
+.reg .f64 a,b,aa,bb,ab,u,v,w0,w1,norm,cosine,z,t,r;
+.reg .pred p,neg;
+ld.param.u64 A,[args];
+ld.param.u64 B,[args+8];
+ld.param.u64 O,[args+16];
+ld.param.u32 width,[args+32];
+ld.param.f32 alpha,[args+40];
+mov.u32 row,%ctaid.x;
+mov.u32 tid,%tid.x;
+mul.lo.u32 i,row,width;
+mad.wide.u32 A,i,4,A;
+mad.wide.u32 B,i,4,B;
+mad.wide.u32 O,i,4,O;
+mov.u32 i,tid;
+mov.f64 aa,0d0000000000000000;
+mov.f64 bb,aa;
+mov.f64 ab,aa;
+SUM:
+setp.ge.u32 p,i,width;
+@p bra REDUCE;
+mad.wide.u32 ap,i,4,A;
+mad.wide.u32 bp,i,4,B;
+ld.global.f32 x,[ap];
+ld.global.f32 y,[bp];
+cvt.f64.f32 a,x;
+cvt.f64.f32 b,y;
+fma.rn.f64 aa,a,a,aa;
+fma.rn.f64 bb,b,b,bb;
+fma.rn.f64 ab,a,b,ab;
+add.u32 i,i,256;
+bra SUM;
+REDUCE:
+mov.u32 ptr,gram;
+mad.lo.u32 ptr,tid,8,ptr;
+mov.u32 step,128;
+TREE:
+st.shared.f64 [ptr],aa;
+st.shared.f64 [ptr+2048],bb;
+st.shared.f64 [ptr+4096],ab;
+bar.sync 0;
+setp.ge.u32 p,tid,step;
+@p bra NEXT;
+mad.lo.u32 other,step,8,ptr;
+ld.shared.f64 a,[other];
+ld.shared.f64 b,[other+2048];
+ld.shared.f64 r,[other+4096];
+add.f64 aa,aa,a;
+add.f64 bb,bb,b;
+add.f64 ab,ab,r;
+NEXT:
+bar.sync 0;
+shr.u32 step,step,1;
+setp.ne.u32 p,step,0;
+@p bra TREE;
+setp.ne.u32 p,tid,0;
+@p bra BROADCAST;
+max.f32 alpha,alpha,0f00000000;
+min.f32 alpha,alpha,0f3f800000;
+cvt.f64.f32 v,alpha;
+sub.f64 u,0d3ff0000000000000,v;
+mov.f64 w0,u;
+mov.f64 w1,v;
+mul.f64 r,u,v;
+setp.eq.f64 p,r,0d0000000000000000;
+@p bra WEIGHTS;
+min.f64 r,aa,bb;
+setp.lt.f64 p,r,0d3d719799812dea11;
+@p bra WEIGHTS;
+sqrt.rn.f64 aa,aa;
+sqrt.rn.f64 bb,bb;
+mul.f64 r,aa,bb;
+div.rn.f64 cosine,ab,r;
+setp.lt.f64 p,cosine,0dbfeffbe76c8b4396;
+@p bra WEIGHTS;
+mul.f64 norm,u,aa;
+fma.rn.f64 norm,v,bb,norm;
+setp.le.f64 p,cosine,0d3feffbe76c8b4396;
+@p bra ARC;
+// ||u A/na + v B/nb||^2 = 1 - 2uv(1-cosine).
+min.f64 cosine,cosine,0d3ff0000000000000;
+sub.f64 r,cosine,0d3ff0000000000000;
+mul.f64 r,r,u;
+add.f64 r,r,r;
+fma.rn.f64 r,r,v,0d3ff0000000000000;
+sqrt.rn.f64 r,r;
+div.rn.f64 norm,norm,r;
+bra NORMALIZE;
+ARC:
+// acos(c) via 2 asin(sqrt(z)), z=(1-|c|)/2 <= 1/2.
+// Horner coefficients C(2k,k)/(4^k (2k+1)).
+setp.lt.f64 neg,cosine,0d0000000000000000;
+abs.f64 z,cosine;
+sub.f64 z,0d3ff0000000000000,z;
+mul.f64 z,z,0d3fe0000000000000;
+mov.f64 t,0d3f751ba308d3dcb1;
+fma.rn.f64 t,t,z,0d3f7782dda12f684c;
+fma.rn.f64 t,t,z,0d3f7a6863d70a3d71;
+fma.rn.f64 t,t,z,0d3f7df3bd37a6f4df;
+fma.rn.f64 t,t,z,0d3f812ef3cf3cf3cf;
+fma.rn.f64 t,t,z,0d3f83fde50d79435e;
+fma.rn.f64 t,t,z,0d3f87a87878787878;
+fma.rn.f64 t,t,z,0d3f8c99999999999a;
+fma.rn.f64 t,t,z,0d3f91c4ec4ec4ec4f;
+fma.rn.f64 t,t,z,0d3f96e8ba2e8ba2e9;
+fma.rn.f64 t,t,z,0d3f9f1c71c71c71c7;
+fma.rn.f64 t,t,z,0d3fa6db6db6db6db7;
+fma.rn.f64 t,t,z,0d3fb3333333333333;
+fma.rn.f64 t,t,z,0d3fc5555555555555;
+fma.rn.f64 t,t,z,0d3ff0000000000000;
+sqrt.rn.f64 z,z;
+mul.f64 t,t,z;
+add.f64 t,t,t;
+@neg sub.f64 t,0d400921fb54442d18,t;
+mul.f64 a,u,t;
+mul.f64 b,v,t;
+cvt.rn.f32.f64 s0,a;
+cvt.rn.f32.f64 s1,b;
+sin.approx.f32 s0,s0;
+sin.approx.f32 s1,s1;
+cvt.f64.f32 u,s0;
+cvt.f64.f32 v,s1;
+neg.f64 r,cosine;
+fma.rn.f64 r,r,cosine,0d3ff0000000000000;
+sqrt.rn.f64 r,r;
+div.rn.f64 norm,norm,r;
+NORMALIZE:
+mul.f64 u,u,norm;
+mul.f64 v,v,norm;
+div.rn.f64 w0,u,aa;
+div.rn.f64 w1,v,bb;
+WEIGHTS:
+st.shared.f64 [gram],w0;
+st.shared.f64 [gram+8],w1;
+BROADCAST:
+bar.sync 0;
+ld.shared.f64 w0,[gram];
+ld.shared.f64 w1,[gram+8];
+mov.u32 i,tid;
+WRITE:
+setp.ge.u32 p,i,width;
+@p ret;
+mad.wide.u32 ap,i,4,A;
+mad.wide.u32 bp,i,4,B;
+mad.wide.u32 op,i,4,O;
+ld.global.f32 x,[ap];
+ld.global.f32 y,[bp];
+cvt.f64.f32 a,x;
+cvt.f64.f32 b,y;
+mul.f64 a,w0,a;
+fma.rn.f64 a,w1,b,a;
+cvt.rn.f32.f64 x,a;
+st.global.f32 [op],x;
+add.u32 i,i,256;
+bra WRITE;
+}

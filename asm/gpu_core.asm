@@ -7,7 +7,7 @@ default rel
 ; One slot per PTX argument, low bits for scalars. Grid counts are CTAs.
 ; The driver copies the by-value parameter block before returning.
 ; See "Slots" above each .entry. All tensors are dense device buffers.
-; Operations use stream zero. A successful launch is asynchronous, so
+; Operations default to stream zero. A successful launch is asynchronous, so
 ; check wan_gpu_sync or an event before reading results or shutting down.
 ;
 ; Grids (omitted dimensions are 1, all divisions round up):
@@ -52,6 +52,25 @@ aligned_nt:
 %else
 global wan_gpu_%1:function
 wan_gpu_%1:
+%endif
+%ifdef xray_first
+    cmp qword [functions+nf*8],0
+    jne %%ready
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    sub rsp,8
+    call wan_gpu_load_xray
+    add rsp,8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    test eax,eax
+    jz %%ready
+    ret
+%%ready:
 %endif
 %ifidni %1,gemm_fp16
     ; Only the unfused, full-width NT case can use eight warps.
@@ -171,6 +190,11 @@ kernel quant_act_nvfp4,32,0,1
 kernel quant_grad_nvfp4_sr,32,0,1
 kernel gemm_nvfp4_nt,32,0,1
 kernel repack_nvfp4_t,256,0,1
+%assign xray_first nf
+module xray
+kernel xray_xattn_token,256
+kernel xray_act_hist,256
+kernel prompt_slerp_f32,256
 
 section .rodata
 sass_active: db "sm86_sass=active",10,0
@@ -215,7 +239,8 @@ launch:
     mov [rsp+24], rdi
     mov qword [rsp], 1
     mov qword [rsp+8], 0
-    mov qword [rsp+16], 0
+    mov r10,[cu_stream]
+    mov [rsp+16],r10
     mov qword [rsp+32], 0
     mov rdi, rax
     mov r9d, 1
@@ -284,17 +309,23 @@ wan_gpu_sm_version:
     mov eax,[sm_version]
     ret
 
-%macro load_fp4 4
+%macro load_optional 4
 global wan_gpu_load_%1:function
 wan_gpu_load_%1:
+%ifidn %1,xray
+    cmp dword [sm_version],86
+%else
     cmp dword [sm_version],120
+%endif
     jb .unsupported
     xor eax,eax
     cmp qword [functions+8*%2],0
     jne .done
     push rbx
+%ifnidn %1,xray
     cmp qword [sm120_sass_module],0
     jne .load_sass
+%endif
     lea rbx,[info_log]
 .scan:
     cmp byte [rbx],0
@@ -304,7 +335,11 @@ wan_gpu_load_%1:
 .load:
     sub rsp,16
     mov rdi,rsp
+%ifidn %1,xray
+    lea rsi,[ptx_xray]
+%else
     lea rsi,[ptx_gemm_%1_sm120]
+%endif
     call unpack_ptx
     test eax,eax
     jnz .out
@@ -325,6 +360,7 @@ wan_gpu_load_%1:
     pop rbx
 .done:
     ret
+%ifnidn %1,xray
 .load_sass:
 %assign i %2
 %rep (%3-%2)
@@ -348,6 +384,7 @@ wan_gpu_load_%1:
     mov eax,ebx
     pop rbx
     ret
+%endif
 .unsupported:
     mov eax,-2
     ret
@@ -363,8 +400,9 @@ wan_gpu_load_%1:
     jmp .out
 
 %endmacro
-load_fp4 mxfp4,eager_functions,nv_first,eager_modules
-load_fp4 nvfp4,nv_first,nf,eager_modules+1
+load_optional mxfp4,eager_functions,nv_first,eager_modules
+load_optional nvfp4,nv_first,xray_first,eager_modules+1
+load_optional xray,xray_first,nf,eager_modules+2
 
 ; Applies on the next initialization. The environment also forces PTX.
 global wan_gpu_set_force_ptx:function
@@ -691,6 +729,14 @@ wan_gpu_shutdown:
     mov dword [sm_version],0
     push rbx
     xor ebx, ebx
+    mov qword [cu_stream],0
+%ifdef GPU_EXE
+    call dit_cleanup
+    call synth_cleanup
+%endif
+    drain_handles graph_exec,cuGraphExecDestroy
+    drain_handles graph,cuGraphDestroy
+    drain_handles stream,cuStreamDestroy_v2
     xor eax, eax
     lea rdi, [functions]
     mov ecx, nf
@@ -742,3 +788,19 @@ wan_gpu_kernel_attribute:
 %ifdef GPU_EXE
 %include "gpu/gpu_start.asm"
 %endif
+%ifndef WIN64
+%ifndef GPU_EXE
+%include "sys/linux_syscalls.inc"
+%endif
+section .bss
+fb_base: resq 1
+fb_width: resd 1
+fb_height: resd 1
+fb_stride: resd 1
+fb_format: resd 1
+%include "ui_draw.inc"
+%include "uefi/demo_sine.inc"
+%include "uefi/uefi_tracker.asm"
+%endif
+
+%include "gpu/synth_hud.asm"

@@ -1,5 +1,6 @@
 default rel
 section .rodata
+legacy_instantiate: db "cuGraphInstantiate_v2",0
 driver_name: db "nvcuda.dll",0
 driver_error: db "Cannot load nvcuda.dll or resolve required CUDA Driver API",13,10
 driver_error_size equ $-driver_error
@@ -28,6 +29,15 @@ win64_entry:
  mov rcx,rbx
  mov rdx,rsi
  win GetProcAddress
+ test rax,rax
+ jnz .resolved
+ lea rdx,[cuda_instantiate_name]
+ cmp rsi,rdx
+ jne .missing
+ mov rcx,rbx
+ lea rdx,[legacy_instantiate]
+ win GetProcAddress
+.resolved:
  test rax,rax
  jz .missing
  stosq

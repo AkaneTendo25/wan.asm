@@ -1,8 +1,15 @@
-; All CUDA calls run on the default stream. Slot arrays are consumed at
+; Slot arrays are consumed at
 ; launch, so the host can reuse them without synchronizing each layer.
 section .bss
 alignb 8
 slots: resq 16
+dit_stream: resq 1
+dit_graph: resq 1
+dit_graph_exec: resq 4             ; [CFG branch][X-Ray off/on]
+dit_key: resd 6
+xray_map_dev: resq 1
+xray_hist_dev: resq 1
+xray_tok_dev: resq 1
 g_weights: resq 17400
 quant_w: resq 17400
 amax_w: resq 17400
@@ -572,6 +579,21 @@ prepare_gpu:
 
 prepare_dit:
  save
+ ; A new arena changes captured addresses even for identical dimensions.
+ call dit_cleanup
+ ; Clamp to the last layer for small models.
+ mov ecx,[layers]
+ dec ecx
+ cmp [xray_block],ecx
+ jbe .block_ok
+ mov [xray_block],ecx
+.block_ok:
+ cmp qword [arg_cuda_graph],0
+ je .stream_ready
+ lea rdi,[dit_stream]
+ mov esi,1
+ checked wan_gpu_stream_create
+.stream_ready:
  cmp dword [dit_loaded],0
  jne .buffers
  mov r15,[weight_map]
@@ -758,6 +780,8 @@ prepare_dit:
 .ready:
  cmp qword [arg_train],0
  jne .training
+ cmp qword [arg_synth],0
+ jne .training
  call prepare_preview
  call prepare_context
 .training:
@@ -908,6 +932,18 @@ prepare_context:
  imul edx,[textdim]
  shl rdx,2
  checked wan_gpu_htod
+ call prepare_context_fast
+ inc r13d
+ cmp r13d,2
+ je .done
+ cmp qword [arg_cfg],0
+ jne .branch
+.done:
+ restore
+
+; r13 selects the KV slice. dtext is already populated on device.
+prepare_context_fast:
+ save
  gpu f32_to_f16,[text_count],256,1,[dtext],[work],[text_count]
  linear_gpu work,ffn,2,[length],[textdim],[dim],3
  linear_gpu ffn,dctx,4,[length],[dim],[dim],1
@@ -922,13 +958,183 @@ prepare_context:
  inc ebx
  cmp ebx,[layers]
  jb .layer
- inc r13d
- cmp r13d,2
+ restore
+
+; Only graph launches use the nonblocking stream. All replay work has
+; completed by the time the caller advances to the head or delta cache.
+dit_invalidate:
+ push rbx
+ lea rbx,[dit_graph_exec]
+.loop:
+ mov rdi,[rbx]
+ test rdi,rdi
+ jz .next
+ checked wan_gpu_graph_exec_destroy
+ mov qword [rbx],0
+.next:
+ add rbx,8
+ lea rax,[dit_graph_exec+32]
+ cmp rbx,rax
+ jb .loop
+ pop rbx
+ ret
+
+dit_cleanup:
+ sub rsp,8
+ call dit_invalidate
+ release_buffer xray_tok_dev
+ release_buffer xray_hist_dev
+ release_buffer xray_map_dev
+ mov rdi,[dit_stream]
+ test rdi,rdi
+ jz .done
+ checked wan_gpu_stream_destroy
+ mov qword [dit_stream],0
+.done:
+ add rsp,8
+ ret
+
+; Geometry/backend changes invalidate both branches. A block change
+; clears only the X-Ray slots. Token bounds are device data.
+dit_check_key:
+ sub rsp,8
+ xor edx,edx
+%macro key_part 2
+ mov eax,[%1]
+ mov ecx,eax
+ xchg eax,[dit_key+%2*4]
+ xor eax,ecx
+ or edx,eax
+%endmacro
+ key_part frames,0
+ key_part height,1
+ key_part pixels_w,2
+ key_part arg_sage_attn,3
+ key_part arg_mxfp4,4
+ test edx,edx
+ jz .block
+ call dit_invalidate
+ release_buffer xray_map_dev
+ mov eax,[xray_block]
+ mov [dit_key+20],eax
+ jmp .done
+.block:
+ mov eax,[xray_block]
+ cmp eax,[dit_key+20]
  je .done
- cmp qword [arg_cfg],0
- jne .branch
+ mov [dit_key+20],eax
+%assign branch_idx 0
+%rep 2
+ mov rdi,[dit_graph_exec+branch_idx*16+8]
+ test rdi,rdi
+ jz .next%[branch_idx]
+ checked wan_gpu_graph_exec_destroy
+ mov qword [dit_graph_exec+branch_idx*16+8],0
+.next%[branch_idx]:
+%assign branch_idx branch_idx+1
+%endrep
+.done:
+ add rsp,8
+ ret
+
+run_transformer:
+ save
+ cmp qword [dit_stream],0
+ je .prepare
+ checked wan_gpu_sync
+.prepare:
+ call dit_check_key
+ cmp qword [xray_enabled],0
+ je .input
+ test r13d,r13d
+ jnz .input
+ ; Module JIT and allocations must happen outside stream capture.
+ cmp qword [xray_tok_dev],0
+ jne .map
+ checked wan_gpu_load_xray
+ device_buf xray_tok_dev,16
+ device_buf xray_hist_dev,80
+.map:
+ cmp qword [xray_map_dev],0
+ jne .tokens
+ device_buf xray_map_dev,[seq],4
+.tokens:
+ mov rdi,[xray_tok_dev]
+ lea rsi,[xray_tok0]
+ mov edx,8
+ mov rcx,[dit_stream]
+ checked wan_gpu_htod_async
+.input:
+ mov rdi,[g_dx]
+ mov rsi,[initial]
+ mov edx,[elements]
+ add rdx,rdx
+ mov rcx,[dit_stream]
+ test rcx,rcx
+ jnz .graph
+ checked wan_gpu_dtod
+ call transformer
+ jmp .done
+.graph:
+ checked wan_gpu_dtod_async
+ lea rbx,[dit_graph_exec]
+ lea rax,[r13*2]
+ test r13d,r13d
+ jnz .slot
+ add rax,[xray_enabled]
+.slot:
+ lea rbx,[rbx+rax*8]
+ cmp qword [rbx],0
+ jne .replay
+ mov rdi,[dit_stream]
+ checked wan_gpu_set_stream
+ mov rdi,[dit_stream]
+ mov esi,2
+ checked wan_gpu_stream_begin_capture
+ call transformer
+ mov rdi,[dit_stream]
+ lea rsi,[dit_graph]
+ checked wan_gpu_stream_end_capture
+ xor edi,edi
+ checked wan_gpu_set_stream
+ mov rdi,rbx
+ mov rsi,[dit_graph]
+ checked wan_gpu_graph_instantiate
+ mov rdi,[dit_graph]
+ checked wan_gpu_graph_destroy
+ mov qword [dit_graph],0
+.replay:
+ mov rdi,[rbx]
+ mov rsi,[dit_stream]
+ checked wan_gpu_graph_launch
+ mov rdi,[dit_stream]
+ checked wan_gpu_stream_sync
 .done:
  restore
+
+xray_probe:
+ sub rsp,8
+ gpu xray_xattn_token,[seq],256,1,[g_dq],[ck],[att_lse],[xray_map_dev],[seq],[length],[heads],[hd],[att_scale],[xray_tok_dev],0,0
+ mov rdi,[xray_hist_dev]
+ xor esi,esi
+ mov edx,20
+ mov rcx,[cu_stream]
+ checked wan_gpu_memset32_async
+ mov r8d,[elements]
+ mov r9d,65536
+ cmp r8d,r9d
+ cmovb r9d,r8d
+ cmp qword [arg_mxfp4],0
+ je .half
+ add r8d,31
+ shr r8d,5
+ gpu xray_act_hist,r9d,256,1,[aq],[ascale],[xray_hist_dev],[elements],1,r8
+ jmp .done
+.half:
+ gpu xray_act_hist,r9d,256,1,[normed],0,[xray_hist_dev],[elements],0,0
+.done:
+ add rsp,8
+ ret
 
 transformer:
  save
@@ -960,6 +1166,14 @@ transformer:
  linear_gpu normed,g_dq,r14+13,[seq],[dim],[dim],1
  rms_gpu g_dq,21,[seq]
  gpu flash_attn_fwd,[seq],64,[heads],[g_dq],[ck],[cv],[normed],[att_lse],[seq],[length],[heads],[hd],[att_scale]
+ cmp qword [xray_enabled],0
+ je .project
+ test r13d,r13d
+ jnz .project
+ cmp ebx,[xray_block]
+ jne .project
+ call xray_probe
+.project:
  linear_gpu normed,g_dx,r14+19,[seq],[dim],[dim],17
  norm_gpu 3
  linear_gpu normed,ffn,r14+23,[seq],[dim],[hidden],3
@@ -1075,12 +1289,7 @@ sample_gpu:
  mov [branch_delta],rax
  cmp dword [skip_now],0
  jne .reuse
- mov rdi,[g_dx]
- mov rsi,[initial]
- mov edx,[elements]
- add rdx,rdx
- checked wan_gpu_dtod
- call transformer
+ call run_transformer
  cmp qword [arg_magcache],0
  je .head
 .reuse:

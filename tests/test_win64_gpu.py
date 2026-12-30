@@ -30,7 +30,7 @@ EULER = ["--steps", "4", "--shift", "1.0"]
 
 def test_pe():
     data = EXE.read_bytes()
-    assert data[:2] == b"MZ" and len(data) < 360448
+    assert data[:2] == b"MZ" and len(data) < 409600
 
     def unpack(fmt, offset):
         return struct.unpack_from("<" + fmt, data, offset)
@@ -250,3 +250,23 @@ def test_mxfp4(tmp_path):
     else:
         assert result.returncode == 0, result.stderr
         assert read(tmp_path / "mx.bin").isfinite().all()
+
+
+def test_synth_graph_text_lora(tmp_path):
+    ex.fixtures(tmp_path)
+    export_umt5.export(tmp_path / "encoder")
+    generator = torch.Generator().manual_seed(7)
+    key = "blocks.0.self_attn.q"
+    save_file({key + ".lora_A.weight": torch.randn(8, 128, generator=generator),
+               key + ".lora_B.weight": torch.randn(128, 8, generator=generator),
+               key + ".alpha": torch.tensor([2.])}, tmp_path / "adapter.safetensors")
+    args = ["--weights", "WanTiny.wbin", "--taehv", "TAEHVTiny.wbin",
+            "--t5", "encoder", "--prompt-text", "a red fox", "--prompt-b", "fog",
+            "--synth", "--synth-mode", "live", "--synth-frames", "3", "--steps", "2",
+            "--music", BUILD.parent / "examples" / "neon_highway.mod", "--cuda-graph"]
+    run(tmp_path, *args, "--ui-record", "base")
+    run(tmp_path, *args, "--ui-record", "morph", "--lora", "adapter.safetensors")
+    base, morph = [(tmp_path / (name + ".bgra")).read_bytes() for name in ("base", "morph")]
+    assert len(base) == len(morph) == 3 * 1280 * 720 * 4
+    # Compare only the generated image, excluding the scale readout.
+    assert base[:676 * 1280 * 4] != morph[:676 * 1280 * 4]

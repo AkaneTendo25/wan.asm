@@ -84,6 +84,9 @@ ui_winmm_names:
  db "waveOutReset",0
  db "waveOutClose",0
  db "waveOutSetVolume",0
+ db "waveOutGetPosition",0
+ db "waveOutPause",0
+ db "waveOutRestart",0
  db 0
 
 ui_wnd_class:   db "WanAsmUnifiedUI",0
@@ -176,6 +179,12 @@ p_waveOutWrite:          resq 1
 p_waveOutReset:          resq 1
 p_waveOutClose:          resq 1
 p_waveOutSetVolume:      resq 1
+p_waveOutGetPosition: resq 1
+p_waveOutPause: resq 1
+p_waveOutRestart: resq 1
+ui_mm_time: resd 3
+ui_synth_pause: resd 1
+ui_last_frame: resq 1
 
 ; Window & GDI state
 ui_hwnd:        resq 1
@@ -477,6 +486,12 @@ ui_probe_gpu_name:
 ; ---------------------------------------------------------------------------
 ui_audio_init:
  save
+ cmp qword [arg_synth],0
+ je .file
+ lea rax,[telem_pcm]
+ mov [ui_pcm_buf],rax
+ jmp .play
+.file:
  mov rsi, [arg_music]
  test rsi, rsi
  jnz .check_file
@@ -499,6 +514,7 @@ ui_audio_init:
  call tracker_render
  mov rdi, r12
  call unmap
+.play:
  cmp dword [pcm_bytes], 0
  je .done
  cmp qword [p_waveOutOpen], 0
@@ -835,6 +851,8 @@ ui_on_dit_step_begin:
 
 ui_on_dit_step_end:
  save
+ cmp qword [arg_synth],0
+ jne .done
  cmp qword [arg_ui], 0
  je .done
  ; Update percentage after step completion
@@ -1943,6 +1961,12 @@ win32_ui_main:
  mov [ui_hdc], rax
 
  ; 4. Init shared 3D demoscene, 5-channel ProTracker audio, optional pixel recorder
+ cmp qword [arg_synth],0
+ je .menu
+ call gpu_pipeline_run
+ call ui_audio_close
+ jmp .release
+.menu:
  call demo_init
  call ui_audio_init
  call ui_rec_open
@@ -1955,28 +1979,7 @@ win32_ui_main:
  jne .shutdown
 
  ; Drain Win32 message queue (PeekMessageA non-blocking)
-.pump:
- push rbp
- mov rbp, rsp
- and rsp, -16
- sub rsp, 64
- lea rcx, [ui_msg]
- xor edx, edx
- xor r8d, r8d
- xor r9d, r9d
- mov dword [rsp + 32], PM_REMOVE
- vzeroupper
- call [p_PeekMessageA]
- mov rsp, rbp
- pop rbp
- test eax, eax
- jz .keys
- lea rcx, [ui_msg]
- uicall p_TranslateMessage
- lea rcx, [ui_msg]
- uicall p_DispatchMessageA
- jmp .pump
-
+ call ui_pump_messages
 .keys:
  call ui_pop_key
  test eax, eax
@@ -2055,6 +2058,7 @@ win32_ui_main:
  call ui_rec_close
  call ui_audio_close
  call demo_free
+.release:
  mov rcx, [ui_hwnd]
  mov rdx, [ui_hdc]
  uicall p_ReleaseDC
@@ -2062,3 +2066,231 @@ win32_ui_main:
  uicall p_DestroyWindow
  xor edi, edi
  jmp win_exit
+
+ui_pump_messages:
+ save
+.pump:
+ push rbp
+ mov rbp, rsp
+ and rsp, -16
+ sub rsp, 64
+ lea rcx, [ui_msg]
+ xor edx, edx
+ xor r8d, r8d
+ xor r9d, r9d
+ mov dword [rsp + 32], PM_REMOVE
+ vzeroupper
+ call [p_PeekMessageA]
+ mov rsp, rbp
+ pop rbp
+ test eax, eax
+ jz .keys
+ lea rcx, [ui_msg]
+ uicall p_TranslateMessage
+ lea rcx, [ui_msg]
+ uicall p_DispatchMessageA
+ jmp .pump
+
+.keys:
+ restore
+
+ui_synth_start:
+ save
+ call ui_audio_init
+ call now
+ mov [ui_start_us],rax
+ restore
+
+; Poll events on the window thread between decoded frames. Audio device
+; positions are cumulative across loops and may be reported in other units.
+ui_synth_clock:
+ save
+.wait:
+ call ui_pump_messages
+.keys:
+ cmp dword [ui_quit],0
+ jne .done
+ call ui_pop_key
+ test eax,eax
+ jz .pace
+ call ui_synth_key
+ jmp .keys
+.pace:
+ cmp dword [ui_synth_pause],0
+ jne .sleep
+ call now
+ mov rbx,rax
+ sub rax,[ui_last_frame]
+ cmp rax,33333
+ jae .ready
+.sleep:
+ mov ecx,2
+ win Sleep
+ jmp .wait
+.ready:
+ cmp qword [ui_last_frame],0
+ je .first
+ mov rcx,rax
+ mov eax,1000000
+ xor edx,edx
+ div rcx
+ mov [hud_fps],eax
+.first:
+ mov [ui_last_frame],rbx
+ cmp dword [ui_audio_ok],0
+ je .fallback
+ cmp qword [p_waveOutGetPosition],0
+ je .fallback
+ mov dword [ui_mm_time],4
+ mov rcx,[ui_hwave]
+ lea rdx,[ui_mm_time]
+ mov r8d,12
+ uicall p_waveOutGetPosition
+ test eax,eax
+ jnz .fallback
+ mov eax,[ui_mm_time+4]
+ cmp dword [ui_mm_time],4
+ je .bytes
+ cmp dword [ui_mm_time],2
+ jne .ms
+ shl rax,2
+ jmp .bytes
+.ms:
+ cmp dword [ui_mm_time],1
+ jne .fallback
+ imul rax,176400
+ xor edx,edx
+ mov ecx,1000
+ div rcx
+ jmp .bytes
+.fallback:
+ mov rax,rbx
+ sub rax,[ui_start_us]
+ imul rax,176400
+ xor edx,edx
+ mov ecx,1000000
+ div rcx
+.bytes:
+ xor edx,edx
+ mov ecx,[pcm_bytes]
+ div rcx
+ mov eax,edx
+ xor edx,edx
+ mov ecx,4*735
+ div ecx
+.done:
+ restore
+
+ui_synth_key:
+ cmp eax,27
+ je .quit
+ cmp eax,'Q'
+ je .quit
+ cmp eax,'M'
+ je ui_audio_toggle_mute
+ cmp eax,32
+ je .pause
+ cmp eax,'V'
+ je .mode
+ cmp eax,9
+ je .tab
+ cmp eax,'R'
+ je .seed
+ cmp eax,38
+ je .up
+ cmp eax,40
+ je .down
+ cmp eax,'0'
+ je .auto
+ cmp eax,'A'
+ je .less
+ cmp eax,'D'
+ je .more
+ cmp eax,'L'
+ je .raise
+ cmp eax,'K'
+ je .lower
+ sub eax,'1'
+ cmp eax,8
+ ja .done
+ call synth_token
+ jmp .refresh
+.quit:
+ mov dword [ui_quit],1
+ ret
+.pause:
+ xor dword [ui_synth_pause],1
+ mov rcx,[ui_hwave]
+ test rcx,rcx
+ jz .done
+ cmp dword [ui_synth_pause],0
+ je .resume
+ uicall p_waveOutPause
+ ret
+.resume:
+ uicall p_waveOutRestart
+ ret
+.mode:
+ xor dword [hud_live],1
+ jmp .refresh
+.tab:
+ xor dword [xray_enabled],1
+ jmp .refresh
+.seed:
+ rdtsc
+ mov [rng_state],eax
+ mov rdi,[latent]
+ imul ecx,[syn_area],80
+ call fill_normal
+ mov rdi,[dz]
+ mov rsi,[latent]
+ imul edx,[syn_area],320
+ checked wan_gpu_htod
+ mov dword [syn_carry],0
+ jmp .refresh
+.up:
+ mov eax,[xray_block]
+ inc eax
+ cmp eax,[layers]
+ jae .done
+ mov [xray_block],eax
+ jmp .refresh
+.down:
+ cmp dword [xray_block],0
+ je .done
+ dec dword [xray_block]
+ jmp .refresh
+.auto:
+ mov dword [syn_manual],0
+ mov dword [syn_lora_manual],0
+ jmp .refresh
+.less:
+ movss xmm0,[hud_alpha]
+ subss xmm0,[syn_manual_step]
+ jmp .manual
+.more:
+ movss xmm0,[hud_alpha]
+ addss xmm0,[syn_manual_step]
+.manual:
+ xorps xmm1,xmm1
+ maxss xmm0,xmm1
+ minss xmm0,[unit]
+ movss [hud_alpha],xmm0
+ mov dword [syn_manual],1
+ jmp .refresh
+.raise:
+ movss xmm0,[hud_lora]
+ addss xmm0,[syn_lora_step]
+ jmp .lora
+.lower:
+ movss xmm0,[hud_lora]
+ subss xmm0,[syn_lora_step]
+.lora:
+ xorps xmm1,xmm1
+ maxss xmm0,xmm1
+ movss [hud_lora],xmm0
+ mov dword [syn_lora_manual],1
+.refresh:
+ mov dword [syn_valid],0
+.done:
+ ret

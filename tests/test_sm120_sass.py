@@ -110,12 +110,15 @@ def test_elf_and_ptz():
     source = (ROOT / "asm/gpu_core.asm").read_text()
     eager, optional = source.split("%assign eager_modules nm")
     modules = re.findall(r"^module (\w+),[01],1$", source, re.M)
-    assert len(modules) == len(set(modules)) == source.count("\nmodule ") == 14
+    assert len(modules) == len(set(modules)) == 14
+    assert source.count("\nmodule ") == 15
     assert eager.count("\nmodule ") == 12 and modules[-2:] == ["gemm_mxfp4_sm120", "gemm_nvfp4_sm120"]
     assert "module gemm_mxfp4_sm120,0,1" in optional
     assert "module gemm_nvfp4_sm120,0,1" in optional
+    assert "module xray" in optional and "module xray" not in eager
     names = re.findall(r"^kernel (\w+),\d+,[01],1$", source, re.M)
-    assert len(names) == source.count("\nkernel ") == len(found) == 55
+    assert len(names) == len(found) == 55
+    assert source.count("\nkernel ") == 58
     assert set(names) == found
     assert found == EXPECTED_KERNELS, f"diff={found ^ EXPECTED_KERNELS}"
     for name in EXPECTED_KERNELS:

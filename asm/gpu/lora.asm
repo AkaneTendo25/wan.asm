@@ -60,8 +60,15 @@ gpu_lora:
     sub rsp,8
     mov r12,rdx
     mov [lora_stack],rsp
-    movss [lora_scale],xmm0
     call .finite
+%ifdef GPU_EXE
+    cmp qword [arg_synth],0
+    je .scale
+    movss xmm0,[unit]
+    mov qword [morph_bytes],2560*64
+.scale:
+%endif
+    movss [lora_scale],xmm0
     cmp rsi,8
     jb .bad
     sub rsi,8
@@ -390,8 +397,19 @@ gpu_lora:
     call .finite
 .factor:
     movss [rbx+116],xmm0
+%ifdef GPU_EXE
+    cmp qword [arg_synth],0
+    je .ordinary
+    ; A multiple of 16 with bit 4 set keeps lora_pack in NN layout.
+    add eax,15
+    and eax,-16
+    or eax,16
+    jmp .padded
+.ordinary:
+%endif
     add eax,7
     and eax,-8
+.padded:
     mov [rbx+112],eax
     mov edx,[rbx+48]
     add edx,ecx
@@ -400,6 +418,12 @@ gpu_lora:
     ja .bad
     lea rax,[rdx*2]
     lea rax,[rax+rcx*4]
+%ifdef GPU_EXE
+    cmp qword [arg_synth],0
+    je .peak
+    add [morph_bytes],rax
+.peak:
+%endif
     cmp r12,rax
     cmovb r12,rax
 .advance:
@@ -415,6 +439,10 @@ gpu_lora:
     mov esi,3*2560*64
     cmp rsi,r12
     cmovb rsi,r12
+%ifdef GPU_EXE
+    cmp qword [arg_synth],0
+    cmovne rsi,[morph_bytes]
+%endif
     call wan_gpu_alloc
     test eax,eax
     jnz .free_raw
@@ -426,6 +454,14 @@ gpu_lora:
     jnz .cleanup
     lea rbx,[lora_groups]
     lea rbp,[lora_args]
+%ifdef GPU_EXE
+    cmp qword [arg_synth],0
+    je .normal
+    call morph_pack
+    xor eax,eax
+    jmp .done
+.normal:
+%endif
     mov qword [lora_counts],0
     mov dword [lora_counts+8],0
 %ifdef GPU_EXE
@@ -771,3 +807,182 @@ gpu_lora:
 .found:
     movzx eax,byte [rdi+rcx+1]
     ret
+%ifdef GPU_EXE
+section .bss
+morph_bytes: resq 1
+morph_count: resd 1
+morph_delta: resd 1
+lora_cur_scale: resd 1
+morph_gate: resd 65536
+section .rodata
+morph_steps: dd 20.0
+morph_eps: dd 0.01
+section .text
+
+; Reserve the descriptor prefix once. Each tail holds its own packed B,A,gate.
+morph_pack:
+ save
+ mov r14,[lora_space]
+ add r14,2560*64
+ lea r15,[lora_queues]
+.next:
+ cmp byte [rbx+120],0
+ je .skip
+ mov rax,[lora_raw]
+ mov rdx,rax
+ add rax,[rbx+32]
+ add rdx,[rbx]
+ mov [rbp],rax
+ mov [rbp+8],rdx
+ mov [rbp+16],r14
+ mov eax,[rbx+48]
+ mov [rbp+24],rax
+ mov ecx,[rbx+20]
+ mov [rbp+32],rcx
+ add eax,ecx
+ imul eax,[rbx+112]
+ mov r12d,eax
+ lea esi,[rax+255]
+ shr esi,8
+ mov eax,[rbx+16]
+ mov [rbp+40],rax
+ mov eax,[rbx+112]
+ mov [rbp+48],rax
+ mov eax,[rbx+56]
+ mov [rbp+56],rax
+ mov eax,[rbx+24]
+ mov [rbp+64],rax
+ mov eax,[rbx+116]
+ mov [rbp+72],rax
+ mov rdi,rbp
+ mov edx,1
+ mov ecx,1
+ checked wan_gpu_lora_pack
+ mov [r15],r14
+ mov eax,[rbx+112]
+ mov [r15+40],rax
+ imul eax,[rbx+48]
+ lea rax,[r14+rax*2]
+ mov [r15+8],rax
+ mov rax,[rbx+104]
+ mov [r15+16],rax
+ mov rax,[rbp+24]
+ mov [r15+24],rax
+ mov rcx,[rbp+32]
+ mov [r15+32],rcx
+ mov eax,[rbx+116]
+ mov [r15+52],eax
+ mov rax,[rbx+96]
+ mov eax,[rax]
+ mov [r15+60],eax
+ lea r14,[r14+r12*2]
+ lea r14,[r14+rcx*4]
+ add r15,64
+ inc dword [morph_count]
+.skip:
+ add rbx,128
+ cmp rbx,r13
+ jb .next
+ mov rdi,[lora_space]
+ lea rsi,[lora_queues]
+ mov edx,[morph_count]
+ shl edx,6
+ checked wan_gpu_htod
+ restore
+
+gpu_lora_morph:
+ save
+ mulss xmm0,[morph_steps]
+ roundss xmm0,xmm0,0
+ divss xmm0,[morph_steps]
+ movd r15d,xmm0
+ subss xmm0,[lora_cur_scale]
+ movss [morph_delta],xmm0
+ movd eax,xmm0
+ and eax,0x7fffffff
+ cmp eax,[morph_eps]
+ jb .done
+ lea rbx,[lora_queues]
+ mov ecx,[morph_count]
+.scale:
+ movss xmm0,[rbx+52]
+ mulss xmm0,[morph_delta]
+ movss [rbx+48],xmm0
+ add rbx,64
+ dec ecx
+ jnz .scale
+ mov rdi,[lora_space]
+ lea rsi,[lora_queues]
+ mov edx,[morph_count]
+ shl edx,6
+ checked wan_gpu_htod
+ xor r12d,r12d
+ lea rbx,[lora_queues]
+ lea rbp,[lora_args]
+.next:
+ mov esi,[rbx+32]
+ mov edx,[rbx+24]
+ mov eax,esi
+ or eax,edx
+ test eax,63
+ jnz .small
+ mov eax,r12d
+ shl eax,6
+ add rax,[lora_space]
+ mov [rbp],rax
+ mov qword [rbp+16],0
+ mov rdi,rbp
+ shr esi,6
+ shr edx,6
+ mov ecx,1
+ checked wan_gpu_lora_hot_merge_fp16
+ jmp .advance
+.small:
+ ; The hot kernel has no boundary predicates. Reuse the NN gate for tails.
+ mov rsi,rbx
+ mov rdi,rbp
+ mov ecx,6
+ rep movsq
+ mov qword [rbp+48],0
+ mov qword [rbp+56],8
+ mov qword [rbp+64],0
+ mov rax,[rbx+16]
+ mov [rbp+80],rax
+ mov eax,[rbx+40]
+ imul eax,[rbx+32]
+ add rax,rax
+ add rax,[rbx+8]
+ mov [rbp+72],rax
+ lea rdi,[morph_gate]
+ mov ecx,[rbx+32]
+ mov eax,[rbx+48]
+ rep stosd
+ mov rdi,[rbp+72]
+ lea rsi,[morph_gate]
+ imul edx,[rbx+32],4
+ checked wan_gpu_htod
+ mov rdi,rbp
+ mov esi,[rbx+32]
+ add esi,127
+ shr esi,7
+ mov edx,[rbx+24]
+ add edx,127
+ shr edx,7
+ mov ecx,1
+ checked wan_gpu_gemm_fp16
+.advance:
+ ; Keep an optional W8A8 projection coherent with the FP16 master.
+ mov ebp,[rbx+60]
+ with_table quant_w, cmp qword [tbl+rbp*8],0
+ je .next_weight
+ gpu quant_act_per_row_s8,[rbx+24],1,1,[rbx+16],slot_at(quant_w,rbp*8),slot_at(scale_w,rbp*8),[rbx+32]
+.next_weight:
+ lea rbp,[lora_args]
+ add rbx,64
+ inc r12d
+ cmp r12d,[morph_count]
+ jb .next
+ mov [lora_cur_scale],r15d
+.done:
+ restore
+%endif

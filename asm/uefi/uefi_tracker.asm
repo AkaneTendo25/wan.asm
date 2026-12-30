@@ -49,7 +49,18 @@ section .text
 ; rdi PCM, rsi module, rdx exact file size. Validate every referenced
 ; pattern and sample extent before exposing any pointer to the mixer.
 tracker_render:
+%ifmacro save 0
     save
+%else
+    ; Standalone ELF library has no executable syscall macros.
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,8
+%endif
     mov [mod_base],rsi
     mov [mod_output],rdi
     mov dword [pcm_bytes],0
@@ -69,6 +80,10 @@ tracker_render:
     mov dword [mod_channels],4
     cmp dword [rsi+1080],'M.K.'
     je .format
+%ifndef UEFI
+    cmp dword [rsi+1080],'4CHN'
+    je .format
+%endif
     cmp dword [rsi+1080],'5CHN'
     jne .done
     inc dword [mod_channels]
@@ -119,6 +134,13 @@ tracker_render:
     mov dword [mod_break],-1
     mov dword [mod_tick],0
 .tick:
+%ifndef UEFI
+    ; A note at an exact window boundary belongs to the new frame.
+    cmp dword [telem_left],0
+    jne .updating
+    call telemetry_open
+.updating:
+%endif
     lea rbx,[mod_voices]
     xor ebp,ebp
 .update:
@@ -132,7 +154,22 @@ tracker_render:
     xor edx,edx
     div dword [mod_bpm]
     mov r15d,eax
+%ifndef UEFI
+    ; Snapshot after tick effects. Peaks and triggers accumulate in place,
+    ; so a short final window needs no separate flush.
+    cmp dword [telem_left],0
+    je .snapshot
+%endif
 .mix:
+%ifndef UEFI
+    cmp dword [telem_left],0
+    jne .mix_ready
+    call telemetry_open
+.snapshot:
+    call telemetry_window
+.mix_ready:
+    dec dword [telem_left]
+%endif
     xor r8d,r8d
     xor r9d,r9d
     lea rbx,[mod_voices]
@@ -266,12 +303,47 @@ tracker_render:
     jmp .row
 .end:
     sub r12,[mod_output]
+%ifndef UEFI
+    cmp byte [telem_active],0
+    jne .exact
+%endif
     and r12d,-256
+%ifndef UEFI
+.exact:
+%endif
     mov [pcm_bytes],r12d
 .done:
+%ifmacro restore 0
     restore
+%else
+    add rsp,8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+%endif
 
 mod_scope_sample:
+%ifndef UEFI
+    mov rcx,[telem_frame]
+    test rcx,rcx
+    jz .skip
+    mov edx,eax
+    neg edx
+    cmovs edx,eax
+    shr edx,5
+    cmp edx,255
+    jbe .bounded
+    mov dl,255
+.bounded:
+    cmp dl,[rcx+rbp]
+    jbe .skip
+    mov [rcx+rbp],dl
+.skip:
+%endif
 %ifdef UEFI
 %ifndef UEFI_BS
     mov rdx,r12
@@ -325,6 +397,13 @@ mod_update:
     mov eax,[rbx+voice.instrument]
     test eax,eax
     jz .effect
+%ifndef UEFI
+    mov rdx,[telem_frame]
+    test rdx,rdx
+    jz .no_trigger
+    mov byte [rdx+5+rbp],1
+.no_trigger:
+%endif
     lea rdi,[mod_samples]
     mov rdx,[rdi+rax*8-8]
     mov [rbx+voice.data],rdx
@@ -509,3 +588,124 @@ mod_update:
     div edi
     mov [rbx+voice.step],eax
     ret
+
+%ifndef UEFI
+section .bss
+telem_pcm: resb 44100*30*4
+telem_frame: resq 1
+telem_next: resq 1
+telem_count: resd 1
+telem_capacity: resd 1
+telem_left: resd 1
+telem_prev: resb 1
+telem_active: resb 1
+section .text
+telemetry_open:
+    mov eax,[telem_count]
+    cmp eax,[telem_capacity]
+    jae .full
+    mov rdi,[telem_next]
+    mov [telem_frame],rdi
+    mov rsi,rdi
+    xor eax,eax
+    mov ecx,4
+    rep stosq
+    mov [telem_next],rdi
+    inc dword [telem_count]
+    ret
+.full:
+    mov qword [telem_frame],0
+    ret
+
+telemetry_window:
+    mov dword [telem_left],735
+    mov rsi,[telem_frame]
+    test rsi,rsi
+    jz .done
+    mov eax,[mod_order]
+    mov [rsi+10],al
+    cmp al,[telem_prev]
+    setne [rsi+22]
+    mov [telem_prev],al
+    mov eax,[mod_row]
+    mov [rsi+11],al
+    shl eax,14
+    mov [rsi+14],ax
+    mov eax,[mod_tick]
+    shl eax,14
+    xor edx,edx
+    div dword [mod_speed]
+    add [rsi+14],ax
+    mov eax,[mod_bpm]
+    mov [rsi+12],ax
+    mov rax,r12
+    sub rax,[mod_output]
+    shr eax,2
+    mov [rsi+16],eax
+    mov eax,[mod_channels]
+    mov [rsi+20],al
+    mov eax,[mod_speed]
+    mov [rsi+21],al
+.done:
+    ret
+
+; SysV (data, bytes, optional PCM, cap, frames, limit, &written, &count).
+; The delay line must remain available even for a null or short PCM sink.
+global wan_gpu_mod_telemetry:function
+wan_gpu_mod_telemetry:
+    mov r10,[rsp+8]
+    mov r11,[rsp+16]
+    test r10,r10
+    jz .bad
+    test r11,r11
+    jz .bad
+    mov dword [r10],0
+    mov dword [r11],0
+    test rdi,rdi
+    jz .bad
+    test r9d,r9d
+    jz .setup
+    test r8,r8
+    jz .bad
+.setup:
+    push rdx
+    push rcx
+    sub rsp,8
+    mov [telem_next],r8
+    mov [telem_capacity],r9d
+    mov dword [telem_count],0
+    mov dword [telem_left],0
+    mov byte [telem_prev],255
+    mov byte [telem_active],1
+    mov edx,esi
+    mov rsi,rdi
+    lea rdi,[telem_pcm]
+    call tracker_render
+    mov byte [telem_active],0
+    mov qword [telem_frame],0
+    mov dword [telem_capacity],0
+    add rsp,8
+    pop rcx
+    pop rdi
+    mov eax,[pcm_bytes]
+    test eax,eax
+    jz .bad
+    mov rdx,[rsp+16]
+    mov esi,[telem_count]
+    mov [rdx],esi
+    test rdi,rdi
+    jz .ok
+    cmp ecx,eax
+    cmova ecx,eax
+    and ecx,-4
+    mov rdx,[rsp+8]
+    mov [rdx],ecx
+    lea rsi,[telem_pcm]
+    rep movsb
+.ok:
+    xor eax,eax
+    ret
+.bad:
+    mov eax,-1
+    ret
+%endif

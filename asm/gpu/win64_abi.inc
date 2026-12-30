@@ -73,6 +73,9 @@ section .rodata
 cuda_names:
 %rep %0
  %defstr %%name %1
+ %ifidn %1,cuGraphInstantiateWithFlags
+ cuda_instantiate_name:
+ %endif
  db %%name,0
  %rotate 1
 %endrep
@@ -100,7 +103,10 @@ cuda_api cuInit,cuDeviceGet,cuDeviceGetName,cuDeviceGetAttribute, \
          cuLaunchKernel,cuMemAlloc_v2,cuMemFree_v2,cuMemcpyHtoD_v2, \
          cuMemcpyDtoH_v2,cuMemcpyDtoD_v2,cuMemsetD32_v2,cuCtxSynchronize, \
          cuEventCreate,cuEventDestroy_v2,cuEventRecord,cuEventSynchronize, \
-         cuEventElapsedTime
+         cuEventElapsedTime,cuStreamCreate,cuStreamDestroy_v2,cuStreamSynchronize, \
+         cuMemcpyHtoDAsync_v2,cuMemcpyDtoHAsync_v2,cuMemcpyDtoDAsync_v2,cuMemsetD32Async, \
+         cuStreamBeginCapture_v2,cuStreamEndCapture,cuGraphLaunch,cuGraphExecDestroy, \
+         cuGraphDestroy,cuGraphInstantiateWithFlags
 
 cuda_launch:
  push rbp

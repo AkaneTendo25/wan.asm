@@ -29,7 +29,9 @@ default rel
 section .rodata
 gpu_options: db "--weights",0,"--taehv",0,"--prompt",0,"--noise",0,"--seed",0,"--dump-latent",0,"--out",0,"--threads",0,"--trace",0,"--one-step",0,"--frames",0,"--height",0,"--width",0,"--steps",0,"--shift",0,"--timesteps",0,"--dmd",0,"--vae",0,"--t5",0,"--prompt-text",0,"--dump-prompt",0,"--gpu-info",0,"--cfg",0,"--neg-prompt",0,"--neg-prompt-file",0,"--magcache",0,"--sage-attn",0,"--w8a8",0,"--lora",0,"--lora-scale",0,"--live-preview",0,"--decode-only",0,"--dump-rgb",0,0
 train_options: db "--train",0,"--train-data",0,"--train-steps",0,"--lora-rank",0,"--lora-alpha",0,"--lr",0,"--weight-decay",0,"--grad-clip",0,"--save-lora",0,"--preview-after",0,"--dump-grads",0,"--fixed-sample",0,"--replay-flow",0,"--replay-block",0,"--pack-wds",0,"--input-dir",0,"--vae-enc",0,"--prompt-dim",0,"--prompt-length",0,"--mxfp4",0,"--train-shuffle",0,"--save-every",0,"--warmup",0,"--qlora-nvfp4",0,0
-ui_options: db "--ui",0,"--music",0,"--autostart",0,"--ui-record",0,"--ptx",0,0
+ui_options: db "--ui",0,"--music",0,"--autostart",0,"--ui-record",0,"--ptx",0,"--cuda-graph",0,"--xray",0,"--xray-block",0,"--xray-token",0,"--synth",0,"--prompt-b",0,"--prompt-b-file",0,"--synth-mode",0,"--synth-frames",0,"--synth-script",0,0
+ui_record_error: db "--ui --synth --ui-record cannot be combined. Omit --ui for synth recording.",10
+ui_record_error_len equ $-ui_record_error
 nv_error: db "qlora-nvfp4 requires sm_120+ (Blackwell), detected sm_"
 nv_error_len equ $-nv_error
 nv_train: db "NVFP4 weights require --train --qlora-nvfp4",10
@@ -108,8 +110,22 @@ arg_music: resq 1
 arg_autostart: resq 1
 arg_ui_record: resq 1
 arg_ptx: resq 1
+arg_cuda_graph: resq 1
+xray_enabled: resq 1
+arg_xray_block: resq 1
+arg_xray_token: resq 1
+arg_synth: resq 1
+arg_text_b: resq 1
+arg_file_b: resq 1
+arg_synth_mode: resq 1
+arg_synth_frames: resq 1
+arg_synth_script: resq 1
+xray_block: resd 1
+xray_tok0: resd 1
+xray_tok1: resd 1
+resd 2
 latent: resq 1
-prompt: resq 2
+prompt: resq 3
 sixdim: resd 1
 stride_kv: resd 1
 cfg: resd 1
@@ -285,6 +301,12 @@ _start:
  jnz .match
  add r12,8
  mov eax,1
+ cmp ebx,66
+ je .set
+ cmp ebx,62
+ je .set
+ cmp ebx,63
+ je .set
  cmp ebx,56
  je .set
  cmp ebx,61
@@ -337,11 +359,44 @@ _start:
  jne .more
  lea rsi,[ui_options]
 .more:
- cmp ebx,62
+ cmp ebx,72
  jb .try
  jmp fatal
 
 .run:
+ cmp qword [arg_ui],0
+ je .options
+ cmp qword [arg_synth],0
+ je .options
+ cmp qword [arg_ui_record],0
+ je .options
+ address rsi,ui_record_error
+ mov edx,ui_record_error_len
+ jmp mx_incompatible.emit
+.options:
+ mov eax,15
+ mov rsi,[arg_xray_block]
+ test rsi,rsi
+ jz .block
+ cmp byte [rsi],'-'
+ jne .positive
+ inc rsi
+ call number
+ xor eax,eax
+ jmp .block
+.positive:
+ call number
+.block:
+ mov [xray_block],eax
+ mov rsi,[arg_xray_token]
+ test rsi,rsi
+ jz .options_done
+ call number
+ cmp eax,511
+ ja fatal
+ mov [xray_tok0],eax
+ mov [xray_tok1],eax
+.options_done:
  mov eax,[arg_ptx]
  mov [force_ptx],eax
 %ifdef WIN64
@@ -440,7 +495,13 @@ gpu_pipeline_run:
  mov [%2],eax
 %%done:
 %endmacro
+ cmp qword [arg_synth],0
+ je .ordinary
+ call synth_options
+ jmp .spatial
+.ordinary:
  extent arg_f,frames
+.spatial:
  extent arg_h,height
  extent arg_w,pixels_w
 .shape:
@@ -524,6 +585,12 @@ gpu_pipeline_run:
  mov rdx,[arg_text]
  test ebp,ebp
  jz .source
+ cmp ebp,2
+ jne .negative
+ mov rsi,[arg_file_b]
+ mov rdx,[arg_text_b]
+ jmp .source
+.negative:
  mov rsi,[arg_neg_prompt_file]
  mov rdx,[arg_neg_prompt]
 .source:
@@ -599,11 +666,26 @@ gpu_pipeline_run:
  call close_file
 .next:
  inc ebp
- cmp ebp,2
+ cmp ebp,3
  je .encoded
+ cmp ebp,2
+ je .secondary
  cmp qword [arg_cfg],0
  jne .encode_branch
+.secondary:
+ cmp qword [arg_synth],0
+ je .encoded
+ mov ebp,2
+ mov rax,[arg_file_b]
+ or rax,[arg_text_b]
+ jnz .encode_branch
+ mov rax,[prompt]
+ mov [prompt+16],rax
 .encoded:
+ cmp qword [arg_synth],0
+ je .pool_done
+ call synth_words
+.pool_done:
  call pool_stop
  mov rdi,[t5_map]
  test rdi,rdi
@@ -663,6 +745,11 @@ gpu_pipeline_run:
  cmp qword [arg_decode_only],0
  jne .decode
  call prepare_dit
+ cmp qword [arg_synth],0
+ je .classic
+ call synth_run
+ jmp .end
+.classic:
 %ifdef WIN64
  mov edi,3
  mov esi,24
@@ -995,5 +1082,6 @@ schedule:
 %include "gpu/wan_train_gpu.asm"
 %include "gpu/safetensors_out.asm"
 %include "gpu/output.asm"
+%include "gpu/wan_synth.asm"
 
 %include "gpu/y4m_in.asm"
