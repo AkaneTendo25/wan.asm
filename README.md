@@ -43,10 +43,26 @@ $ readelf -d build/wan_gpu.asm.bin | grep NEEDED
 
 Exact reproduction command in [Audio-reactive video](#audio-reactive-video).
 
-- **Assembly runtime.** 53,335 lines of NASM (79 files) and 8,109 lines of PTX (15 files). The x86-64 CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) binaries are standalone. The Linux and Windows GPU builds use the CUDA Driver API (`libcuda.so.1` and `nvcuda.dll`, respectively).
+**50 KiB Runtime `sm_120` SASS Emitter (`wan64k`):** uncompressed `51,192`-byte (`49.99 KiB`) Linux ELF64 executable (`libcuda.so.1` only, no embedded PTX or CUBIN) that emits **26 Blackwell kernels (`292,608 B` / `285.75 KiB` SASS — `5.72×` the executable size, packaged into a `334,080 B` in-memory CUBIN)** in `0.36–0.40 ms` at startup (`~0.5–0.9 ms` cold CPU) and runs Wan2.1-1.3B inference in FP16 (`2,840.51 MB` DiT weights), `--mxfp8` (`1,492.02 MB`, `1.90×` smaller, `cos=0.9617 / 23.05 dB` vs FP16 at `832×480`; `823.43 ms` vs `722.66 ms` FP16 due to standalone activation quantization), or `--mxfp4` (`796.03 MB`, `3.57×` smaller). Model weights (`.wbin`) and prompt embeddings are external.
+
+```sh
+$ wc -c build/wan64k
+51192 build/wan64k
+$ readelf -d build/wan64k | grep NEEDED
+ 0x0000000000000001 (NEEDED)             Shared library: [libcuda.so.1]
+$ ./build/wan64k --no-gpu --dump-jit-cubin /tmp/wan64k.cubin
+elf_bytes=51192 sass_bytes=292608 cubin_bytes=334080 jit_ms=0.902907
+$ nvdisasm -c /tmp/wan64k.cubin | grep -Ec '(O|Q)MMA\.SF'
+384
+```
+
+Full measurements (`192 QMMA.SF + 192 OMMA.SF`, FP16 / MXFP8 / MXFP4 tables, synthetic `--probe-14b` block benchmarks, and demo commands) in [50 KiB Runtime `sm_120` SASS Emitter](#wan64k).
+
+- **Assembly runtime.** 62,322 lines of NASM (93 files) and 8,109 lines of PTX (15 files). The x86-64 CPU (`wan.asm.bin`) and UEFI (`BOOTX64.EFI`) binaries are standalone. The Linux and Windows GPU builds use the CUDA Driver API (`libcuda.so.1` and `nvcuda.dll`, respectively).
 - **Runs without an OS.** The unified `BOOTX64.EFI` (266,240 bytes, 260 KiB) detects GP104 automatically and falls back to CPU AVX2 when the GPU or required firmware is unavailable. It supports FAT32 on VirtIO-blk and preloads files from USB with live UEFI console progress before `ExitBootServices()`. The `BOOTX64_UEFI_BS.EFI` image (90,112 bytes, 88 KiB) keeps firmware services for disk access and multiprocessing (tested on Ryzen 5 1600).
 - **Custom CPU and GPU kernels.** AVX2/FMA/AVX-VNNI GEMM, FlashAttention, Winograd 3D VAE, SentencePiece, and 24-layer UMT5-XXL on CPU (`wan.asm.bin`, 54,864 bytes, 53.578125 KiB static ELF64 with a `futex` thread pool). GPU kernels include 15 PTX modules, direct Pascal `sm_61` SASS, direct Ampere `sm_86` SASS for FP16/INT8 GEMM and FlashAttention, and direct Blackwell `sm_120` Pure-SASS covering 55/55 core inference and training kernels (36 inference, 15 LoRA training, 4 native NVFP4 QLoRA). No cuBLAS, cuDNN, CUTLASS, or BLAS dependencies.
 - **Linux and Windows GPU binaries.** `wan_gpu.asm.bin` (353,992 bytes, Linux/WSL2) and `wan_gpu.exe` (376,832 bytes, 368 KiB, Windows PE32+) embed `sm86_kernels.cubin`, `sm120_kernels.cubin`, and PTX. Use `--ptx` or `WAN_GPU_PTX=1` to force PTX. Both read Wan and Diffusers `.safetensors` directly via 64 MiB streaming buffers.
+- **Runtime `sm_120` SASS emitter and 14B block probe (`wan64k`).** Unlike `wan_gpu.asm.bin` (which embeds prebuilt CUBINs and PTX), `wan64k` (`51,192 B` on Linux; `51,256 B` with the WSL2 rpath) emits its `26` Blackwell kernels (`292,608 B` SASS, `5.72×` its own binary size) into memory at startup with no embedded PTX, CUBIN, or PCM tables. In addition to external-weight 1.3B FP16 / `--mxfp8` / `--mxfp4` inference, `--probe-14b` benchmarks one synthetic 14B transformer block (`dim=5120`, projected 40-layer DiT VRAM `16.16 GB` in MXFP8 / `9.13 GB` in MXFP4 vs `29.77 GB` in FP16) with no external model files. See [50 KiB Runtime `sm_120` SASS Emitter](#wan64k).
 - **LoRA training.** 3D VAE encoder dataset packing (`--pack-wds`), activation checkpointing, 40 KiB SMEM FlashAttention backward (0 register spills reported by `ptxas` on SM86), AdamW, native NVFP4 QLoRA (`--qlora-nvfp4`) on `sm_120`, and ComfyUI-compatible `.safetensors` output. 0.79 s/step (images) and 3.62 s/step (17-frame video) at 832x480, one sample per step on an RTX 3090.
 - **Unified assembly 3D UI and tracker audio.** The same x86-64 NASM 3D tunnel, Z-buffered rotating torus, copperbars, sine-scroller, and 5-channel ProTracker-compatible `.MOD` player/mixer (`asm/ui_draw.inc`, `asm/uefi/uefi_demo.asm`, `asm/uefi/uefi_tracker.asm`) drive both OS-free `BOOTX64.EFI` (UEFI GOP + Intel HDA DMA) and native Windows `wan_gpu.exe --ui` (`user32`/`gdi32`/`winmm` loaded dynamically, live per-step TAEHV previews, and 16 fps playback).
 - **OS-free DiT inference, 3D Wan2.1 VAE decoding, and video-LoRA training on NVIDIA Pascal GP104.** On a physical GTX 1070 (8 GiB), the GP104 driver ran four INT8 DiT inference steps (`dmd=1`, `shift=5`) in 332.0 s at VBIOS boot clocks using direct `sm_61` SASS, matching the CPU AVX-VNNI reference bit-for-bit (`cos_sim = 1.000000`, `max_abs_err = 0.0`). With its 64-bit GMMU mapping (`PD1[1..13]`, up to `6.5 GiB` VRAM), `BOOTX64.EFI` also decodes full 17-frame `832x480` video via 7 direct `sm_61` SASS 3D `Wan2.1_VAE` kernels in `115.9 s` (`3,766 MiB` peak VRAM, bit-for-bit identical to CUDA `sm_61` and `80.08 dB` PSNR vs PyTorch FP32) and trains 30-layer rank-16 W8A32 QLoRA adapters (`300` target matrices, `21.9M` trainable parameters) for both 1-frame images (`2.24 GiB` VRAM, `37.5 s/step`, `-18.23%` fixed-probe loss drop after 10 steps) and 17-frame `832x480` video clips (`F=5`, `seq=7800`, `4.21 GiB` active VRAM / `4.71 GiB` peak VA, `446.0 s/step`, `900/900` exported `.safetensors` tensors bit-for-bit identical to the CUDA `sm_61` reference).
@@ -61,6 +77,7 @@ Exact reproduction command in [Audio-reactive video](#audio-reactive-video).
 | `BOOTX64.EFI` | 266,240 bytes (260 KiB) | Unified UEFI, GP104 (DiT + 3D WanVAE + QLoRA + Live Self-Trainer) or CPU AVX2 | physical GTX 1070 and QEMU |
 | `BOOTX64_UEFI_BS.EFI` | 90,112 bytes (88 KiB) | UEFI Boot Services throughout (disk I/O, x2APIC MP Services) | physical Ryzen 5 1600 |
 | `wan_gpu.asm.bin` | 353,992 bytes | Linux / WSL2, NVIDIA `sm_86`+ (`sm_120` direct SASS incl. MXFP4 and NVFP4) | working (RTX 3090, RTX 5090) |
+| `wan64k` | 51,192 bytes (49.99 KiB) | Linux / WSL2, NVIDIA `sm_120` (runtime SASS, 1.3B FP16 / `--mxfp8` / `--mxfp4`, synthetic `--probe-14b`) | working (RTX 5090) |
 | `libwan_gpu.so` | 918,248 bytes | Linux / WSL2, CUDA Driver API | shared library |
 | `wan_gpu.exe` | 376,832 bytes (368 KiB) | Windows x64, NVIDIA `sm_86`+ (CLI + native `--ui`) | working (RTX 3090) |
 | `BOOTX64_GP104.EFI` | 28,672 bytes (28 KiB) | Standalone UEFI diagnostics | physical GTX 1070 and OVMF |
@@ -362,6 +379,88 @@ Full 30-layer Wan2.1-1.3B inference, 832x480, 17 frames, 4 steps, seed 42, inter
 | `fp16` (Wan2.1 VAE) | 780.4 | 727.6 | **1.07x** | 405.6 | 461.9 | 1622 / 1624 | — | 57.22 dB |
 
 Direct `sm_120` SASS accelerates DiT across all 7 modes (+7% to +17% on FP16/W8A8/SageAttention, and **2.27x–2.36x** on Blackwell MXFP4 via pipelined 128x128 `OMMA.SF` tiling), while the straightforward direct-SASS ports of the 3D VAE / TAEHV decode kernels currently run 12–22% slower than PTX (`0.78x–0.88x`).
+
+<a id="wan64k"></a>
+### 50 KiB Runtime `sm_120` SASS Emitter & Wan2.1-1.3B/14B MXFP8/MXFP4 Testbench (`wan64k`)
+
+The uncompressed ELF64 executable (51,192 bytes / 49.99 KiB on Linux, 51,256 bytes with the WSL2 rpath, both `< 65,536 B`) loads external `.wbin` weights for 1.3B inference. `--probe-14b` uses synthetic weights and requires no external model files.
+
+At startup, `build/wan64k` emits 26 Blackwell kernels (292,608 bytes of SASS) into a 334,080-byte in-memory CUBIN and loads it with `cuModuleLoadData`. The 1.3B Perflow runs below reported `jit_ms` of 0.36–0.40 ms. The executable links only against `libcuda.so.1` and contains no embedded PTX, CUBIN or PCM tables. The HUD displays the string `0 PTX | 0 CUBIN | 0 PCM`, so the string check looks for PTX directives and the UPX signature.
+
+```sh
+make build/wan64k build/wan64k_probe build/wan64k_jit_test build/wan_gpu.asm.bin build/sm120_kernels.cubin
+wc -c build/wan64k                            # 51192 on Linux, 51256 on WSL2
+readelf -d build/wan64k | grep NEEDED         # libcuda.so.1 only
+strings build/wan64k | grep -E '\.version|\.target|\.entry|// PTX|UPX!'  # no matches (exit 1)
+./build/wan64k --no-gpu --dump-jit-cubin /tmp/wan64k.cubin && nvdisasm -c /tmp/wan64k.cubin | grep -Ec '(O|Q)MMA\.SF'  # 384 (192 OMMA.SF + 192 QMMA.SF)
+```
+
+#### Wan2.1-T2V-1.3B inference
+
+The 30-layer DiT runs in FP16 by default. With `--mxfp8` (mutually exclusive with `--mxfp4`), `quant_act_mxfp8` quantizes all 300 DiT matrices on the GPU at load time into OCP MXFP8 (E4M3 + non-clipping UE8M0 `ceil(log2(max_abs / 448))`), and `gemm_mxfp8_nt` executes 192 `QMMA.SF` instructions (`m16n8k32`, `mxf8f6f4`), cutting DiT weight VRAM from 2,840.51 to 1,492.02 MB (1.90× reduction) while preserving FP16 visual fidelity. With `--mxfp4`, `quant_act_mxfp4` + `gemm_mxfp4_nt` (192 `OMMA.SF` instructions) cut DiT weight VRAM further to 796.03 MB (3.57× reduction).
+
+RTX 5090, Perflow, 4 steps, shift 5, TAEHV (fixed initial noise per resolution). Cosine similarity compares latents and PSNR compares decoded YUV frames.
+
+| Output | Latent T×H×W | Mode | weight_vram_mb | dit_ms | tae_ms | vs FP16 (cos_sim / PSNR) |
+|---|---|---|---:|---:|---:|---:|
+| 832×480, 17 frames | 5×60×104 | `fp16` | 2,840.51 | 722.66 | 44.85 | 1.0000 / inf |
+| 832×480, 17 frames | 5×60×104 | `--mxfp8` | 1,492.02 | 823.43 | 44.39 | **0.9617 / 23.05 dB** |
+| 832×480, 17 frames | 5×60×104 | `--mxfp4` | 796.03 | 708.61 | 44.39 | 0.7399 / 16.97 dB |
+| 384×256, 5 frames | 2×32×48 | `fp16` | 2,840.51 | 109.51 | 4.43 | 1.0000 / inf |
+| 384×256, 5 frames | 2×32×48 | `--mxfp8` | 1,492.02 | 103.49 | 4.42 | **0.9960 / 33.34 dB** |
+| 384×256, 5 frames | 2×32×48 | `--mxfp4` | 796.03 | 83.44 | 4.40 | 0.8439 / 20.10 dB |
+
+FP16 and MXFP4 match `wan_gpu.asm.bin` byte for byte at the same precision (`cos_sim = 1.0`, `PSNR = inf`). The last column measures 4-step end-to-end quantization drift against FP16.
+
+At `dim=1536`, `seq=7800`, FlashAttention and separate `quant_act_mxfp8` / `quant_act_mxfp4` launches dominate overhead; `--mxfp8` prioritizes near-lossless 1.90× VRAM compression over raw throughput on 1.3B, while `--mxfp4` prioritizes 3.57× VRAM compression and speed.
+
+#### Wan2.1-14B synthetic block
+
+`--probe-14b` runs one full transformer block in FP16, MXFP8, and MXFP4 with `dim=5120`, `ffn=13824`, 40 heads × 128 channels and `txt_len=512`. The default latent shape is 5×60×104 (`seq=7800`). RTX 5090 measurements below include per-GEMM activation quantization (`quant_ms`) in `mxfp8_ms` and `mxfp4_ms`.
+
+| Stage | fp16_ms | mxfp8_ms (cos) | mxfp4_ms (cos) | mxfp4 quant_ms | mxfp4 speedup |
+|---|---:|---:|---:|---:|---:|
+| `self_q` | 1.839 | 2.277 (0.999652) | 1.446 (0.999592) | 0.585 | 1.27× |
+| `self_k` | 1.845 | 2.278 (0.999652) | 1.447 (0.999593) | 0.585 | 1.27× |
+| `self_v` | 1.846 | 2.276 (0.999652) | 1.449 (0.999590) | 0.586 | 1.27× |
+| `self_o` | 1.855 | 2.322 (1.000000) | 1.487 (0.999999) | 0.587 | 1.25× |
+| `cross_q` | 1.841 | 2.276 (0.999642) | 1.452 (0.999565) | 0.587 | 1.27× |
+| `cross_kv` | 0.397 | 0.410 (0.999239) | 0.289 (0.999239) | 0.088 | 1.37× |
+| `cross_o` | 1.872 | 2.319 (0.999944) | 1.495 (0.999868) | 0.588 | 1.25× |
+| `ffn_up` | 4.889 | 5.140 (0.999331) | 2.882 (0.995797) | 0.587 | 1.70× |
+| `ffn_down` | 5.105 | 6.185 (0.999854) | 3.919 (0.999363) | 1.574 | 1.30× |
+| `norm_rope_attn` | 8.691 | 8.571 (0.999099) | 8.467 (0.999022) | 0.000 | 1.03× |
+| `block_total` | 30.045 | 33.901 (0.999854) | 24.149 (0.999363) | 5.768 | 1.24× |
+
+**40-layer projection.** With `cross_kv_per_step=1`, the measured block times imply 1,201.80 ms/step (**4.81 s** for 4 DiT steps) in FP16, 1,356.04 ms/step (**5.42 s**, 0.89×) in MXFP8, and 965.97 ms/step (**3.86 s**, 1.24×) in MXFP4. The main optimization target for both quantized paths is standalone activation quantization (~5.77 ms per block).
+
+**Estimated DiT memory.** For 40 layers plus 1,183.15 MB of KV, activation and scratch buffers, DiT totals **29.77 GB** in FP16 (28,586.82 MB weights), **16.16 GB** in MXFP8 (14,975.00 MB weights, **18.20 GB headroom** on a 32 GiB RTX 5090), and **9.13 GB** in MXFP4 (7,949.54 MB weights, **25.23 GB headroom**). These decimal totals exclude TAEHV, UMT5 and driver allocations.
+
+#### Examples
+
+`--demo` interpolates between two prompts and renders a 1280×720 HUD with a scrolling SASS listing, a four-channel oscilloscope and a wireframe torus. Both `--hud` and `--demo` accept `--mxfp8` or `--mxfp4` (FP16 by default). Audio is synthesized at 44.1 kHz in stereo. Use `--music` to supply a 4-channel, 31-instrument ProTracker `.MOD` file (`M.K.` or `4CHN`). The bundled 5-channel `examples/*.mod` tracks are for `wan_gpu` and `BOOTX64.EFI`.
+
+```sh
+# Use --mxfp8 (near-lossless, 1.49 GB weights), --mxfp4 (0.80 GB), or omit both for FP16.
+./build/wan64k --mxfp8 --weights build/wan_perflow_fp16.wbin --taehv build/taew2_1.wbin \
+  --prompt build/wan_fox_prompt.bin --frames 5 --height 60 --width 104 \
+  --steps 4 --shift 5.0 --seed 42 --dump-latent latent.bin --out video.y4m
+
+./build/wan64k --probe-14b
+./build/wan64k --probe-14b --frames 1 --height 32 --width 48
+
+# 20 s demo with a 1280x720 HUD at 16 fps and procedural 4-channel stereo audio
+./build/wan64k --demo \
+  --weights build/wan_perflow_fp16.wbin --taehv build/taew2_1.wbin \
+  --prompt build/wan_fox_prompt.bin --prompt2 build/prompt_b.bin \
+  --frames 5 --height 60 --width 80 --steps 4 --shift 5.0 --seed 303 \
+  --audio-seconds 20 --audio-out wan64k_demo.wav --out wan64k_demo.y4m
+ffmpeg -y -i wan64k_demo.y4m -i wan64k_demo.wav \
+  -c:v libx264 -pix_fmt yuv420p -crf 17 -movflags +faststart -c:a aac -b:a 192k wan64k_demo.mp4
+
+# CPU checks, RTX 5090 runtime parity and synthetic 14B block tests
+WAN64K_REQUIRE_GPU=1 WAN_WEIGHTS_DIR=build pytest tests/test_wan64k_probe.py tests/test_wan64k.py -s
+```
 
 ### LoRA training and `--pack-wds`
 Dataset packing and training run from the same GPU binary. Place same-resolution Y4M or PPM clips alongside `.txt` captions (or `.bin` embeddings), pack them with the 3D VAE encoder (`kind=7`), and train:
@@ -814,7 +913,7 @@ HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO python3 tools/pack_train_clip.py \
 </details>
 
 <details>
-<summary><strong>Codebase map (94 files, 61,444 lines) and pytest suites</strong></summary>
+<summary><strong>Codebase map (108 files, 70,431 lines) and pytest suites</strong></summary>
 
 | Directory | Files | Lines | Contents |
 |---|---:|---:|---|
@@ -823,8 +922,9 @@ HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO python3 tools/pack_train_clip.py \
 | `asm/sys/` | 5 | 1,393 | `linux_syscalls.inc`, `memory`, `start`, `threads`, `y4m` |
 | `asm/uefi/` + `asm/uefi_boot.asm` + `asm/ui_draw.inc` | 30 | 20,211 | `ui_draw.inc`, `demo_sine.inc`, `uefi_pe.inc`, `uefi_sys`, `uefi_demo`, `uefi_tracker`, `uefi_audio_hda`, `uefi_ebs_{sys,disk,fat32,smp,ps2}`, `timing`, `uefi_gp104_probe` + `gp104_*.inc` (incl. `gp104_train.inc`, `gp104_vae.inc`, `gp104_clk.inc`, `gp104_scene.inc`, `gp104_live.inc`, `gp104_live_cfg.inc`, `gp104_live_hud.inc`, `gp104_live_capture.inc`) |
 | `asm/gpu/` + `core.asm` + `gpu_core.asm` + `win64_gpu.asm` | 31 | 24,845 | `gpu_start`, `wan_synth`, `synth_hud`, `win32_ui`, `wan_dit_gpu`, `wan_train_gpu`, `lora`, `safetensors_{in,out}`, `wan_vae_{gpu,enc_gpu}`, `y4m_in`, `cuda_drv`, `win64_{pe,abi,sys}`, `sm61_*` (incl. `sm61_train_kernels.asm`, `sm61_vae_kernels.asm`), `sass_sm86.inc`, `sm86_kernels.asm`, `sass_sm120.inc`, `sm120_kernels.asm`, `sm120_train_kernels.asm`, `sm120_nvfp4_kernels.asm` |
+| `asm/gpu/jit/` | 14 | 8,987 | `sm120_jit_core`, `cubin_elf64`, `gen_gemm_fp16`, `gen_flash_attn`, `gen_implicit`, `gen_mxfp4_omma`, `ir_dit_kernels.inc`, `ir_taehv_kernels.inc`, `jit_bundle`, `wan64k_probe`, `wan64k_main`, `wan64k_dit_taehv`, `wan64k_synth`, `wan64k_hud` |
 | `asm/gpu/ptx/` | 15 | 8,109 | `gemm_fp16`, `gemm_w8a8`, `gemm_mxfp4_sm120`, `gemm_nvfp4_sm120`, `flash_attn_{fwd,bwd}`, `sage_attn_fwd`, `vae_conv3d`, `implicit`, `norms_{rope,bwd}`, `sampling`, `xray`, `lora`, `adamw_lora` |
-| **Total** | **94** | **61,444** | **53,335 lines NASM (79 files) + 8,109 lines PTX (15 files)** |
+| **Total** | **108** | **70,431** | **62,322 lines NASM (93 files) + 8,109 lines PTX (15 files)** |
 
 The counts cover NASM and PTX only. `tools/pack_synth_video.py` muxes synth recordings. `tools/pack_live_capture.py` unpacks live captures and `tools/remote_ssh.py` provides shared SSH helpers for the hardware validation scripts.
 
@@ -848,7 +948,7 @@ Optional env vars for full-weight parity tests: `WAN_REFERENCE_ROOT`, `UMT5_CASE
 
 - GP104 enforces hardware signature verification on Falcon microcode, so OS-free GPU execution requires official `linux-firmware/nvidia/gp104/` blobs placed on FAT32 outside this repository.
 - UEFI EBS/BS comparisons and several CLI timings are single runs without multi-trial variance bounds.
-- Unit and synthetic tests (`tests/test_wan_large_offsets.py`, `tests/test_gpu_streaming_14b.py`) verify 64-bit tensor offsets, streaming upload, and single-block 14B geometry (`dim=5120`, `ffn_dim=13824`, 40 heads). Full 40-layer inference and training have not been benchmarked on a real Wan2.1-T2V-14B checkpoint.
+- Unit and synthetic tests (`tests/test_wan_large_offsets.py`, `tests/test_gpu_streaming_14b.py`, `build/wan64k --probe-14b`) verify 64-bit tensor offsets, streaming upload, and single-block 14B geometry (`dim=5120`, `ffn_dim=13824`, 40 heads). Full 40-layer inference and training have not been run on a real Wan2.1-T2V-14B checkpoint.
 - Direct Ampere SASS covers the four main inference GEMM and FlashAttention forward kernels on `sm_86`. LoRA backward passes on `sm_86` use PTX. Direct Blackwell SASS covers 55/55 core inference and training kernels on `sm_120` (`ptx_modules_loaded = 0` for normal inference, FP16 LoRA training and `--qlora-nvfp4` training). Only the three optional `--xray`/`--synth` kernels require lazy loading of `xray.ptx`. Other supported CUDA architectures (`sm_86`+) use PTX. Pascal `sm_61` uses separate direct SASS verified on a GTX 1070.
 
 ## Credits & License
