@@ -1,45 +1,62 @@
 ; MXFP4 IR. As in the FP16 generator, slots 241..254 are variables,
 ; so use aliases for literal high registers across pointer expansions.
 section .rodata
-gen_quant_act_mxfp4:
- db ldcu_ur4_ir,S2R,0,SR_CTAID_X,S2R,1,SR_CTAID_Y,S2R,2,SR_TID_X
- db LDC4,3,ZR,221,arg_lo_ir(4,3),MAD,5,0,3,1,MADI,6,1,32,2
- db CMPU,0,6,4,1,MAD,7,0,4,6,ptr_ir(8,0,7,1),MOV,10,ZR
- db raw(LD16,SLOW,P0),10,8,4,0,wait_nop(1),RESET_SB,HALF,11,10,2,ZR,ABSF,12,11,ZR,1
- %assign lane_xor 16
- %rep 5
-  db SHFL,13,12,lane_xor,31,3,FMAX,12,12,13
+quant_load_reduce_ir:
+ db shr_ir(5,2,3),ANDI,6,2,7,MADI,5,1,32,5,CMPU,0,5,3,6,quit_ir(0)
+ db SHL,7,5,5,MADI,7,6,4,7
+ db MAD,16,0,4,ZR,HI,17,0,4,ZR
+ db CC,16,0,16,7,ZR,ADDX,17,ZR,17,ZR,0
+ db CC,16,0,16,16,ZR,ADDX,17,17,17,ZR,0
+ db LDCU64,6,ZR,112,ADD64,16,16,6
+ db ADDI,9,7,4,ZR,CMPU,0,9,4,3,ANDI,9,16,7,CMPUI,1,9,0,2,PAND,0,0,1,BRA,1,8
+ db LD64,10,16,4,0
+ db HALF,12,10,2,ZR,HALF,13,10,3,ZR,HALF,14,11,2,ZR,HALF,15,11,3,ZR,BRA,2,PT
+ db MARK,1
+ repeat_ir 4,D,12,1,A,0,1,B,0,2
+ db ADDI,9,7,A,ZR,CMPU,0,9,4,1,MOV,10,ZR
+ db raw(LD16,SLOW,P0),10,16,4,B,wait_nop(1),RESET_SB,HALF,D,10,2,ZR,END_IR
+ db MARK,2,ABSF,18,12,ZR,1
+ db ABSF,19,13,ZR,1,FMAX,18,18,19
+ db ABSF,19,14,ZR,1,FMAX,18,18,19
+ db ABSF,19,15,ZR,1,FMAX,18,18,19
+ %assign lane_xor 4
+ %rep 3
+  db SHFL,19,18,lane_xor,31,3,FMAX,18,18,19
   %assign lane_xor lane_xor/2
  %endrep
- imm32_ir -2
- db shr_ir(14,12,23),CMPUI,0,14,0,5,ADDI,15,14,IMM,ZR,SELI,14,15,127,0
- db ptr_ir(8,2,5,0),CMPUI,0,2,0,2,raw(ST8,STORE,P0),8,14,0,wait_nop(1),RESET_SB
+ db END_IR
+
+quant_scale_mul_ir:
+ db MAD,7,0,3,5,ptr_ir(16,2,7,0),CMPUI,0,6,0,2,raw(ST8,STORE,P0),16,9,0
  imm32_ir 254
- db MOVI,15,IMM,SUBMAD,15,15,1,14,SHL,15,15,23,FMUL,11,11,15
- db SHFL,13,11,1,31,3,ANDI,15,2,1,CMPUI,0,15,0,2,PACK4,16,13,11
- db shr_ir(17,2,1),MADI,17,5,16,17,ptr_ir(8,1,17,0)
- db raw(ST8,STORE,P0),8,16,0,wait_nop(1),RESET_SB,quit_ir(PT),END_IR
+ db MOVI,10,IMM,SUBMAD,10,10,1,9,SHL,10,10,23
+ db FMUL,12,12,10,FMUL,13,13,10,FMUL,14,14,10,FMUL,15,15,10,END_IR
+
+gen_quant_act_mxfp4:
+ db ldcu_ur4_ir,S2R,0,SR_CTAID_X,S2R,1,SR_CTAID_Y,S2R,2,SR_TID_X
+ db arg_lo_ir(4,3),ADDI,3,4,63,ZR,shr_ir(3,3,6),SHL,3,3,1
+ invoke_ir quant_load_reduce_ir
+ imm32_ir -2
+ db shr_ir(9,18,23),CMPUI,0,9,0,5,ADDI,10,9,IMM,ZR,SELI,9,10,127,0
+ invoke_ir quant_scale_mul_ir
+ db PACK4,11,13,12,PACK4,19,15,14,SHL,19,19,8,ORR,11,11,19
+ db MADI,18,7,8,6,wait_nop(1),RESET_SB,ptr_ir(16,1,18,1)
+ db ST16,16,11,0,DRAIN,quit_ir(PT),END_IR
 
 gen_quant_act_mxfp8:
  db ldcu_ur4_ir,S2R,0,SR_CTAID_X,S2R,1,SR_CTAID_Y,S2R,2,SR_TID_X
- db LDC4,3,ZR,221,arg_lo_ir(4,3),MAD,5,0,3,1,MADI,6,1,32,2
- db CMPU,0,6,4,1,MAD,7,0,4,6,ptr_ir(8,0,7,1),MOV,10,ZR
- db raw(LD16,SLOW,P0),10,8,4,0,wait_nop(1),RESET_SB,HALF,11,10,2,ZR,ABSF,12,11,ZR,1
- %assign lane_xor 16
- %rep 5
-  db SHFL,13,12,lane_xor,31,3,FMAX,12,12,13
-  %assign lane_xor lane_xor/2
- %endrep
+ db arg_lo_ir(4,3),ADDI,3,4,31,ZR,shr_ir(3,3,5)
+ invoke_ir quant_load_reduce_ir
  imm32_ir 0x3b124924
- db FMULI,13,12,IMM
+ db FMULI,19,18,IMM
  imm32_ir 0x7fffff
- db ADDI,14,13,IMM,ZR,shr_ir(14,14,23),CMPUI,0,12,0,5,SELI,14,14,127,0
- db ptr_ir(8,2,5,0),CMPUI,0,2,0,2,raw(ST8,STORE,P0),8,14,0,wait_nop(1),RESET_SB
- imm32_ir 254
- db MOVI,15,IMM,SUBMAD,15,15,1,14,SHL,15,15,23,FMUL,11,11,15
- db PACK8,16,ZR,11,MADI,17,5,32,2,ptr_ir(8,1,17,0)
- db raw(ST8,STORE,PT),8,16,0,wait_nop(1),RESET_SB,quit_ir(PT),END_IR
+ db ADDI,9,19,IMM,ZR,shr_ir(9,9,23),CMPUI,0,18,0,5,SELI,9,9,127,0
+ invoke_ir quant_scale_mul_ir
+ db PACK8,11,13,12,PACK8,19,15,14,SHL,19,19,16,ORR,11,11,19
+ db MADI,18,7,8,6,wait_nop(1),RESET_SB,ptr_ir(16,1,18,2)
+ db ST32,16,11,0,DRAIN,quit_ir(PT),END_IR
 
+%define tmp8 185
 %define mbase 186
 %define nbase 187
 %define maskreg 188
@@ -53,6 +70,7 @@ gen_gemm_mxfp4_nt:
  set_ir maskreg,244
  db SHL,mbase,6,7,SHL,nbase,11,7,SHL,215,11,16,ORR,215,215,6
  db ADDI,213,22,63,ZR,shr_ir(213,213,6),SHL,22,213,5,SHL,19,213,1,MOV,211,22
+ set_ir C,0
  invoke_ir mx_prologue_ir
  ; Each stage consumes two K64 fragments while filling the next free slot.
  %assign stage 0
@@ -67,17 +85,21 @@ gen_gemm_mxfp4_nt:
 
 gen_gemm_mxfp8_nt:
  invoke_ir tile_origin_ir
+ set_ir tmp8,160
  set_ir mbase,248
  set_ir nbase,249
  set_ir maskreg,244
  db SHL,mbase,6,7,SHL,nbase,11,7,SHL,215,11,16,ORR,215,215,6
  db ADDI,213,22,31,ZR,shr_ir(213,213,5),SHL,22,213,5,MOV,19,213,MOV,211,22
+ set_ir C,1
  invoke_ir mx_prologue_ir
  ; Each stage consumes two K32 FP8 fragments while filling the next free slot.
  %assign stage 0
  %rep 3
   set_ir stage_rd,16*stage
   set_ir stage_wr,8*((stage+2) % 3)
+  set_ir Y,190+2*stage
+  set_ir Z,191+2*stage
   invoke_ir mx8_step
   %assign stage stage+1
  %endrep
@@ -116,6 +138,7 @@ mx_prologue_ir:
  db ANDI,25,18,1,MADI,25,25,64,nbase,ADD3,25,25,23,ZR,ADDI,26,21,IMM,ZR
  repeat_ir 8,D,224,2,A,0,8
  db ADDI,27,25,A,ZR,MINUR,27,27,26,MAD,28,27,19,ZR,ptr_ir(D,12,28,0),END_IR
+ db IF_EQ,C,1,20,ORR,27,19,216,ORR,27,27,224,ANDI,27,27,1,SHL,27,27,8,ORR,214,214,27
  db ANDI,27,17,2,CMPUI,0,27,0,2,ANDI,27,17,3,CMPUI,1,27,0,2
  repeat_ir 6,D,240,2
  db fast_ir(CLEAR),D,END_IR
@@ -273,9 +296,8 @@ mx8_step:
   db raw(LDSM4,EF,PT),D,H,A,0,END_IR,END_IR
   %if !half
    invoke_ir mx_copy
-   db wait_nop(12),fast_ir(XORI),208,208,32,XORI,209,209,32
-   set_ir C,0
    invoke_ir mx8_scales
+   db wait_nop(12),fast_ir(XORI),208,208,32,XORI,209,209,32
   %endif
   %assign half half+1
  %endrep
@@ -283,16 +305,27 @@ mx8_step:
  set_ir J,144
  set_ir G,wait_ir(2)
  invoke_ir mx8_mma
- set_ir C,1
- invoke_ir mx8_scales
+ repeat_ir 12,D,240,1
+ db raw(SHR,FAST,PT),D,D,8,ZR,END_IR
  set_ir H,160
  set_ir J,176
- set_ir G,WAIT50
+ set_ir G,wait_ir(48)
  invoke_ir mx8_mma
  db END_IR
 mx8_scales:
+ imm32_ir 256
+ db ANDI,tmp8,214,IMM,raw(CMPUI,PRED,PT),2,tmp8,0,5,BRA,Y,2
  repeat_ir 12,D,240,1,A,216,2,B,0,1,EF,0,0
- db IF_EQ,B,4,4,PLUS,EF,0,1,raw(LD8,read_ir(1),EF),D,A,4,C,END_IR,END_IR
+ db IF_EQ,B,4,4,PLUS,EF,0,1,raw(LD16,read_ir(1),EF),D,A,4,0,END_IR
+ db BRA,Z,PT,MARK,Y
+ repeat_ir 12,D,240,1,A,216,2,B,0,1,EF,0,0
+ db IF_EQ,B,4,4,PLUS,EF,0,1,raw(LD8,read_ir(1),EF),D,A,4,0,END_IR
+ db raw(CMPSI,PRED,PT),2,213,1,3,BRA,Z,2
+ db wait_nop(2),RESET_SB
+ repeat_ir 12,D,240,1,A,216,2,B,0,1,EF,0,0
+ db IF_EQ,B,4,4,PLUS,EF,0,1,MOV,tmp8,ZR,raw(LD8,read_ir(1),EF),tmp8,A,4,1
+ db wait_nop(2),RESET_SB,SHL,tmp8,tmp8,8,ORR,D,D,tmp8,END_IR
+ db MARK,Z,END_IR
 mx8_mma:
  repeat_ir 4,EF,0,32,V,H,4,W,240,1
  set_ir X,0x7f4

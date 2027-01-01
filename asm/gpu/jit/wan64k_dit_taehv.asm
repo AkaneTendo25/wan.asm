@@ -11,6 +11,9 @@ weight_vram_bytes: resq 1
 scratch: resq 1
 aq: resq 1
 ascale: resq 1
+q_src: resq 1
+q_m: resd 1
+q_k: resd 1
 tae_weights: resq 2148
 staging: resq 1
 section .text
@@ -77,21 +80,43 @@ launch:
  lea rax,[rbp+16]
  ; Linear appends activation and weight scales to the eleven GEMM slots.
  test edi,edi
- jnz launch_args
+ jnz .check_invalidate
  cmp qword [rax+12*8],0
- je launch_args
+ je .invalidate
  mov ecx,[rax+5*8]          ; K
+ mov r8,[rax]               ; src
+ mov r9d,[rax+3*8]          ; M
+ cmp r8,[q_src]
+ jne .do_quant
+ cmp r9d,[q_m]
+ jne .do_quant
+ cmp ecx,[q_k]
+ jne .do_quant
+ cmp r8,[rax+2*8]
+ je .do_quant
+ mov edi,23
+ cmp qword [arg_mxfp8],0
+ je .launch_mx_gemm
+ mov edi,25
+ jmp .launch_mx_gemm
+.do_quant:
+ cmp r8,[rax+2*8]
+ je .no_cache
+ mov [q_src],r8
+ mov [q_m],r9d
+ mov [q_k],ecx
+ jmp .run_quant
+.no_cache:
+ mov qword [q_src],0
+.run_quant:
+ lea edx,[rcx+1023]
+ shr edx,10
  cmp qword [arg_mxfp8],0
  jne .launch_mxfp8
- lea edx,[rcx+63]
- shr edx,6
- add edx,edx
  gpu 22,[rax+3*8],1,edx,[rax],[aq],[ascale],rcx
  mov edi,23
  jmp .launch_mx_gemm
 .launch_mxfp8:
- lea edx,[rcx+31]
- shr edx,5
  gpu 24,[rax+3*8],1,edx,[rax],[aq],[ascale],rcx
  mov edi,25
 .launch_mx_gemm:
@@ -104,6 +129,14 @@ launch:
  add edx,127
  shr esi,7
  shr edx,7
+ jmp launch_args
+.check_invalidate:
+ cmp edi,22
+ je launch_args
+ cmp edi,24
+ je launch_args
+.invalidate:
+ mov qword [q_src],0
 launch_args:
  and rsp,-16
  push rax
@@ -114,10 +147,6 @@ launch_args:
  push 0
  push 1
  mov r8d,256
- cmp edi,22
- je .warp
- cmp edi,24
- je .warp
  cmp edi,23
  je .tile
  cmp edi,25
@@ -351,16 +380,13 @@ upload:
  test rcx,rcx
  jz .advance
  mov edx,[r14+32]
+ add edx,1023
+ shr edx,10
  cmp qword [arg_mxfp8],0
  jne .quant_w_mx8
- add edx,63
- shr edx,6
- add edx,edx
  gpu 22,[r14+28],1,edx,[scratch],[r12+rax*8],rcx,[r14+32]
  jmp .advance
 .quant_w_mx8:
- add edx,31
- shr edx,5
  gpu 24,[r14+28],1,edx,[scratch],[r12+rax*8],rcx,[r14+32]
 .advance:
  add r14,64
@@ -670,8 +696,8 @@ wan64k_run_dit:
 .cache:
  select_kv
  linear dctx,ck,15,512,1536,1536,1
- rms ck,22,512
  linear dctx,cv,17,512,1536,1536,1
+ rms ck,22,512
  advance_layer .cache
  cuda cuCtxSynchronize
  call now
@@ -1332,7 +1358,8 @@ probe_block:
  add rax,rdx
  mov [rbx+8*rbp+50*8],rax
  mov edx,r13d
- shr edx,5
+ add edx,1023
+ shr edx,10
  gpu 22,r12d,1,edx,[rbx+8*rbp+30*8],[rbx+8*rbp+40*8],rax,r13
  lea rdi,[rbx+8*rbp+70*8]
  mov esi,r14d
@@ -1343,7 +1370,8 @@ probe_block:
  add rax,r14
  mov [rbx+8*rbp+80*8],rax
  mov edx,r13d
- shr edx,5
+ add edx,1023
+ shr edx,10
  gpu 24,r12d,1,edx,[rbx+8*rbp+30*8],[rbx+8*rbp+70*8],rax,r13
  inc ebp
  cmp ebp,10
@@ -1374,6 +1402,7 @@ probe_block:
  ; timings, then independent readback. Restore X before every run.
  xor r14d,r14d
 .pass:
+ mov qword [q_src],0
  mov rdi,slot(1)
  mov rsi,[probe_x]
  imul edx,[seq],PD*2
@@ -1416,14 +1445,50 @@ probe_block:
  movzx ecx,byte [rdi+5]
  mov edi,r8d
  test edi,edi
- jnz .other
+ jnz .other_clear
  test r15d,r15d
  jz .dense
  push rcx
- mov edx,[probe_args+40]
- shr edx,5
+ mov r8,[probe_args]
+ mov r9d,[probe_args+24]
+ mov ecx,[probe_args+40]
+ cmp r8,[q_src]
+ jne .probe_do_quant
+ cmp r9d,[q_m]
+ jne .probe_do_quant
+ cmp ecx,[q_k]
+ jne .probe_do_quant
+ cmp r8,[probe_args+16]
+ je .probe_do_quant
+ pop rcx
+ cmp r15d,2
+ je .probe_mx8_cached
+ mov rax,[rbx+rcx*8+10*8]
+ mov [probe_args+8],rax
+ mov edi,23
+ jmp .mx_common
+.probe_mx8_cached:
+ mov rax,[rbx+rcx*8+40*8]
+ mov [probe_args+8],rax
+ mov rax,[rbx+rcx*8+50*8]
+ mov [probe_args+96],rax
+ mov edi,25
+ jmp .mx_common
+.probe_do_quant:
+ cmp r8,[probe_args+16]
+ je .probe_no_cache
+ mov [q_src],r8
+ mov [q_m],r9d
+ mov [q_k],ecx
+ jmp .probe_run_quant
+.probe_no_cache:
+ mov qword [q_src],0
+.probe_run_quant:
  cmp r15d,2
  je .probe_mx8_q
+ mov edx,[probe_args+40]
+ add edx,1023
+ shr edx,10
  gpu 22,[probe_args+24],1,edx,[probe_args],slot(9),slot(10),[probe_args+40]
  pop rcx
  mov rax,[rbx+rcx*8+10*8]
@@ -1438,6 +1503,9 @@ probe_block:
  mov edi,23
  jmp .mx_common
 .probe_mx8_q:
+ mov edx,[probe_args+40]
+ add edx,1023
+ shr edx,10
  gpu 24,[probe_args+24],1,edx,[probe_args],slot(9),slot(10),[probe_args+40]
  pop rcx
  mov rax,[rbx+rcx*8+40*8]
@@ -1462,6 +1530,8 @@ probe_block:
  add edx,127
  shr edx,7
  jmp .launch
+.other_clear:
+ mov qword [q_src],0
 .other:
  cmp edi,5
  jne .launch

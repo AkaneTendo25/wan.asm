@@ -24,8 +24,8 @@ f32_to_f16 add_gated_residual add_residual modulate_add denoise silu_half
 unpack_weights vae_latent vae_gather vae_post vae_rgb vae_clamp_rgb_y4m
 quant_act_mxfp4 gemm_mxfp4_nt quant_act_mxfp8 gemm_mxfp8_nt
 """.split()
-SASS_BYTES = 292608
-CUBIN_BYTES = 334080
+SASS_BYTES = 297856
+CUBIN_BYTES = 339072
 MXFP8_SPECS = {
     "quant_act_mxfp8": (4, 24, 0, 0),
     "gemm_mxfp8_nt": (13, 255, 49152, 1),
@@ -97,13 +97,15 @@ def check_disassembly(path, blob):
         key = ".text." + name
         assert key in listing
         code = actual[key]
-        if key in expected:
+        if key in expected and name != "quant_act_mxfp4":
             assert code == expected[key], name
         raw = path.with_name(name + ".bin")
         raw.write_bytes(code)
         decoded = disassemble(tool, "-b", "SM120", raw)
         assert "EXIT" in decoded
-        if name == "gemm_mxfp4_nt":
+        if name == "quant_act_mxfp4":
+            assert "F2FP.SATFINITE.E2M1" in decoded
+        elif name == "gemm_mxfp4_nt":
             raw.write_bytes(expected[key])
             count = decoded.count("OMMA.SF")
             assert count == disassemble(tool, "-b", "SM120", raw).count("OMMA.SF") > 0
@@ -182,7 +184,11 @@ def run_cases(cuda, image):
                 if value is None:
                     count, fmt = outputs[i]
                     value = bytes([0x55 if idx else 0xaa]) * (count * struct.calcsize(fmt))
-                if isinstance(value, bytes):
+                if isinstance(value, tuple):
+                    raw_bytes, pad = value
+                    buffers[i] = allocate(bytes(pad) + raw_bytes)
+                    value = buffers[i].value + pad
+                elif isinstance(value, bytes):
                     buffers[i] = allocate(value)
                     value = buffers[i].value
                 elif isinstance(value, float):
@@ -274,11 +280,13 @@ def run_cases(cuda, image):
 def check_mxfp4(case, tensor):
     levels = (0., .5, 1., 1.5, 2., 3., 4., 6.)
 
-    def quant(rows, k):
+    def quant(rows, k, src_pad=0):
         blocks = 2 * math.ceil(k / 64)
         src = tensor(rows*k)
-        out = case("quant_act_mxfp4", [src, None, None, k],
-                   {1: (rows*blocks*16, "B"), 2: (rows*blocks, "B")}, rows*32, 32, blocks)
+        arg0 = (src, src_pad) if src_pad else src
+        out = case("quant_act_mxfp4", [arg0, None, None, k],
+                   {1: (rows*blocks*16, "B"), 2: (rows*blocks, "B")},
+                   rows*256, 256, math.ceil(k/1024), jit_only=True)
         q, scales = out[1], out[2]
         # Independent CPU rounding, including negative zero and ties to even.
         values = struct.unpack(f"<{rows*k}e", src)
@@ -301,6 +309,7 @@ def check_mxfp4(case, tensor):
         print("CPU quant exact", rows, k)
         return q, scales, matrix
 
+    quant(3, 32, src_pad=2)
     for m, n, k in [(19, 13, 97), (128, 128, 128), (136, 152, 192), (9, 8, 449)]:
         a, sa, x = quant(m, k)
         b, sb, w = quant(n, k)
@@ -342,12 +351,13 @@ def check_mxfp8(case, tensor):
         for c in range(127)
     )
 
-    def quant(rows, k):
+    def quant(rows, k, src_pad=0):
         blocks = math.ceil(k / 32)
         src = tensor(rows * k)
-        out = case("quant_act_mxfp8", [src, None, None, k],
+        arg0 = (src, src_pad) if src_pad else src
+        out = case("quant_act_mxfp8", [arg0, None, None, k],
                    {1: (rows * blocks * 32, "B"), 2: (rows * blocks, "B")},
-                   rows * 32, 32, blocks, jit_only=True)
+                   rows * 256, 256, math.ceil(blocks / 32), jit_only=True)
         q, scales = out[1], out[2]
         values = struct.unpack(f"<{rows * k}e", src)
         matrix = []
@@ -372,7 +382,8 @@ def check_mxfp8(case, tensor):
         print("CPU MXFP8 quant exact", rows, k)
         return q, scales, matrix
 
-    for m, n, k in [(7, 9, 32), (17, 15, 96), (19, 13, 97), (128, 128, 128), (136, 152, 192), (9, 8, 449)]:
+    quant(3, 32, src_pad=2)
+    for m, n, k, spa, spb in [(7, 9, 32, 0, 0), (17, 15, 64, 1, 0), (17, 15, 64, 0, 1), (17, 15, 96, 0, 0), (19, 13, 97, 0, 0), (128, 128, 128, 0, 0), (136, 152, 192, 0, 0), (9, 8, 449, 0, 0)]:
         a, sa, x = quant(m, k)
         b, sb, w = quant(n, k)
         product = [sum(u * v for u, v in zip(row, col)) for row in x for col in w]
@@ -381,9 +392,11 @@ def check_mxfp8(case, tensor):
         gates = struct.unpack(f"<{n}f", gate)
         residual = struct.unpack(f"<{m * n}e", res)
         cosines = []
+        sa_arg = (sa, spa) if spa else sa
+        sb_arg = (sb, spb) if spb else sb
         for flags in (0, 1, 3, 5, 9, 17, 33):
             fmt = "f" if flags & 32 else "e"
-            out = case("gemm_mxfp8_nt", [a, b, None, m, n, k, 1, flags, bias, gate, res, sa, sb],
+            out = case("gemm_mxfp8_nt", [a, b, None, m, n, k, 1, flags, bias, gate, res, sa_arg, sb_arg],
                        {2: (m * n, fmt)}, 128 * math.ceil(n / 128), 128, math.ceil(m / 128), jit_only=True)
             actual = struct.unpack(f"<{m * n}{fmt}", out[2])
             ref = []
@@ -696,6 +709,10 @@ def test_probe_14b(shape, tmp_path):
         if name == "norm_rope_attn":
             assert r["quant_ms"] == 0 and 0.85 <= r["speedup"] <= 1.15 and r["cos_sim"] >= 0.99
             assert r["mxfp8_quant_ms"] == 0 and 0.85 <= r["mxfp8_speedup"] <= 1.15 and r["mxfp8_cos_sim"] >= 0.99
+        elif name in ("self_k", "self_v"):
+            assert r["cos_sim"] >= .99
+            assert r["mxfp8_cos_sim"] >= .995
+            assert r["quant_ms"] == 0 and r["mxfp8_quant_ms"] == 0
         else:
             assert r["cos_sim"] >= .99
             assert r["mxfp8_cos_sim"] >= .995
